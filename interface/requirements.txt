@@ -1,0 +1,5 @@
+pyserial>=3.5
+
+# só para gerar o executável (python gerar_exe.py)
+pyinstaller>=6.0
+pillow>=10.0

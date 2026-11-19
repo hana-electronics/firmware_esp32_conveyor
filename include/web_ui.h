@@ -1,0 +1,99 @@
+#pragma once
+
+#include <Arduino.h>
+
+// Página de manutenção servida em GET / : status, configuração de rede e
+// gravação de firmware (OTA). As chamadas à API usam o token informado na
+// própria página (header "Authorization: Bearer <token>").
+static const char WEB_UI_HTML[] PROGMEM = R"HTML(<!doctype html>
+<html lang="pt-br"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Inter Loki</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#f2f3f5;color:#222}
+main{max-width:560px;margin:0 auto;padding:16px}
+h1{font-size:1.3em;margin:8px 0 16px}
+section{background:#fff;border-radius:8px;padding:16px;margin-bottom:16px;box-shadow:0 1px 3px #0002}
+h2{font-size:1.05em;margin:0 0 12px}
+label{display:block;margin:8px 0 2px;font-size:.9em}
+input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:7px;border:1px solid #bbb;border-radius:4px}
+button{margin-top:12px;padding:8px 14px;border:0;border-radius:4px;background:#1565c0;color:#fff;cursor:pointer}
+button.sec{background:#666}button:disabled{opacity:.5}
+table{width:100%;border-collapse:collapse;font-size:.92em}td{padding:3px 0}td:first-child{color:#666;width:45%}
+.msg{margin-top:10px;font-size:.9em}.ok{color:#2e7d32}.err{color:#c62828}
+progress{width:100%;margin-top:10px}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;color:#fff;font-size:.85em}
+.auto{background:#c62828}.manual{background:#666}
+</style></head><body><main>
+<h1>Inter Loki - manutenção</h1>
+
+<section><h2>Acesso</h2>
+<label>Token</label><input id="tok" type="password" autocomplete="current-password">
+<button onclick="saveTok()">Entrar</button><div id="authMsg" class="msg"></div>
+</section>
+
+<section><h2>Status</h2><table id="st"><tr><td>-</td></tr></table>
+<button class="sec" onclick="loadStatus()">Atualizar</button></section>
+
+<section><h2>Rede (salva na flash)</h2>
+<label><input id="dhcp" type="radio" name="mode" onchange="toggleIp()"> DHCP</label>
+<label><input id="static" type="radio" name="mode" onchange="toggleIp()"> IP fixo</label>
+<div id="ipf">
+<label>IP</label><input id="ip" type="text">
+<label>Gateway</label><input id="gateway" type="text">
+<label>Máscara</label><input id="subnet" type="text">
+<label>DNS</label><input id="dns" type="text">
+</div>
+<label>Hostname</label><input id="hostname" type="text">
+<label>Novo token (vazio = manter)</label><input id="newtok" type="password" autocomplete="new-password">
+<button onclick="saveCfg()">Salvar e reiniciar</button><div id="cfgMsg" class="msg"></div>
+</section>
+
+<section><h2>Gravar firmware</h2>
+<input id="fw" type="file" accept=".bin">
+<button id="upBtn" onclick="upload()">Gravar</button>
+<progress id="prog" value="0" max="100" hidden></progress><div id="fwMsg" class="msg"></div>
+</section>
+
+<section><h2>Sistema</h2><button class="sec" onclick="restart()">Reiniciar</button>
+<div id="sysMsg" class="msg"></div></section>
+</main><script>
+const $=id=>document.getElementById(id);
+let token=sessionStorage.getItem('tok')||'';$('tok').value=token;
+function msg(id,t,ok){$(id).textContent=t;$(id).className='msg '+(ok?'ok':'err')}
+function hdr(){return{'Authorization':'Bearer '+token}}
+function saveTok(){token=$('tok').value;sessionStorage.setItem('tok',token);loadStatus();loadCfg()}
+async function api(path,opt={}){opt.headers=Object.assign(hdr(),opt.headers||{});
+ const r=await fetch(path,opt);const j=await r.json().catch(()=>({}));
+ if(r.status==401){msg('authMsg','Token inválido',false);throw new Error('401')}
+ if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
+async function loadStatus(){try{const s=await api('/status');msg('authMsg','Conectado',true);
+ const rows=[['Modo','<span class="badge '+s.mode+'">'+(s.mode=='auto'?'automático':'manual')+'</span>'],
+ ['Chave em PULSA',s.switch_pulse?'sim':'não'],['Firmware',s.version],['Hostname',s.device],
+ ['IP',s.ip+(s.static_ip?' (fixo)':' (DHCP)')],['MAC',s.mac],['Link',s.link_mbps+' Mbps'],
+ ['Clientes WebSocket',s.clients],['Uptime',s.uptime_s+' s'],['Heap livre',s.heap+' B'],
+ ['Relés',s.relays.map((v,i)=>(i+1)+':'+(v?'ON':'off')).join('  ')]];
+ $('st').innerHTML=rows.map(r=>'<tr><td>'+r[0]+'</td><td>'+r[1]+'</td></tr>').join('')}catch(e){}}
+function toggleIp(){$('ipf').hidden=$('dhcp').checked}
+async function loadCfg(){try{const c=await api('/api/config');$(c.static_ip?'static':'dhcp').checked=true;
+ for(const k of['ip','gateway','subnet','dns','hostname'])$(k).value=c[k];toggleIp()}catch(e){}}
+async function saveCfg(){const b={static_ip:$('static').checked,hostname:$('hostname').value};
+ for(const k of['ip','gateway','subnet','dns'])b[k]=$(k).value;if($('newtok').value)b.token=$('newtok').value;
+ if(!confirm('Gravar configuração e reiniciar o módulo?'))return;
+ try{await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+ if(b.token){token=b.token;sessionStorage.setItem('tok',token);$('tok').value=token}
+ msg('cfgMsg','Salvo. Reiniciando... '+(b.static_ip?'acesse http://'+b.ip+'/':'verifique o IP no DHCP'),true)}
+ catch(e){msg('cfgMsg',e.message,false)}}
+function upload(){const f=$('fw').files[0];if(!f)return msg('fwMsg','Selecione o arquivo .bin',false);
+ if(!confirm('Gravar '+f.name+'? Os relés serão desligados e o módulo reiniciará.'))return;
+ const x=new XMLHttpRequest(),fd=new FormData();fd.append('firmware',f,f.name);
+ x.open('POST','/api/update');x.setRequestHeader('Authorization','Bearer '+token);
+ $('prog').hidden=false;$('upBtn').disabled=true;
+ x.upload.onprogress=e=>{if(e.lengthComputable)$('prog').value=e.loaded*100/e.total};
+ x.onload=()=>{$('upBtn').disabled=false;let j={};try{j=JSON.parse(x.responseText)}catch(e){}
+  if(x.status==200)msg('fwMsg','Firmware gravado. Reiniciando...',true);else msg('fwMsg',j.error||('HTTP '+x.status),false)};
+ x.onerror=()=>{$('upBtn').disabled=false;msg('fwMsg','Falha na conexão',false)};x.send(fd)}
+async function restart(){if(!confirm('Reiniciar o módulo?'))return;
+ try{await api('/api/restart',{method:'POST'});msg('sysMsg','Reiniciando...',true)}catch(e){msg('sysMsg',e.message,false)}}
+if(token){loadStatus();loadCfg()}
+</script></body></html>)HTML";
