@@ -87,7 +87,15 @@ A ESP32 também envia sozinha pela serial:
 
 ```json
 {"type":"state","mode":"auto","switch_pulse":false,"relays":[true,false,false,false]}
-{"type":"net","link":true,"ip":"192.168.1.50","link_mbps":100}
+{"type":"net","eth_ok":true,"phy_addr":1,"mac":"...","static_ip":false,"link":true,"link_mbps":100,
+ "ip":"172.29.10.80","subnet":"255.255.255.0","gateway":"172.29.10.1","dns":"172.29.20.52"}
+```
+
+No boot e a cada IP recebido a serial também mostra, em texto:
+
+```
+[ETH] DHCP: IP 172.29.10.80  mascara 255.255.255.0  gateway 172.29.10.1  DNS 172.29.20.52
+[ETH] MAC 08:3A:...  100 Mbps full  PHY 1
 ```
 
 Linhas de log começam com `[` (ex.: `[ETH] link ok`) e não são JSON.
@@ -96,7 +104,7 @@ Comandos em texto simples, para um terminal serial comum:
 
 | Comando      | Efeito |
 |--------------|--------|
-| `rede`       | Mostra a configuração salva e o IP atual. |
+| `rede`       | Mostra a configuração salva e a rede em uso (IP, máscara, gateway, DNS, MAC, PHY). |
 | `reset-rede` | Apaga a configuração salva e reinicia com os padrões do `config.h`. |
 
 Use se esquecer o token ou gravar um IP fixo errado.
@@ -133,7 +141,8 @@ Resposta de `/status`:
 {
   "device": "inter-loki", "version": "1.2.0",
   "mode": "auto", "switch_pulse": false,
-  "mac": "...", "ip": "192.168.1.50", "static_ip": true,
+  "eth_ok": true, "phy_addr": 1, "mac": "...", "static_ip": true,
+  "ip": "192.168.1.50", "subnet": "255.255.255.0", "gateway": "192.168.1.1", "dns": "192.168.1.1",
   "link": true, "link_mbps": 100, "uptime_s": 3600,
   "clients": 1, "heap": 180000,
   "relays": [true, false, false, false]
@@ -187,4 +196,13 @@ Broadcast para todos os clientes a cada mudança de relé ou de modo:
   intervalo (0 = desativado).
 - `PULSE_MAX_MS`: duração máxima do pulso.
 - `RELAY_ACTIVE_LOW`: polaridade do módulo de relés.
-- `ETH_PHY_ADDR_CFG`: endereço do PHY (tente 0 se não for detectado).
+- `ETH_PHY_ADDR_CFG`: primeiro endereço do PHY tentado. Se o LAN8720 não
+  responder, o firmware tenta os outros (0 a 3) reiniciando a cada tentativa
+  e salva na flash o que funcionar.
+
+## Erro `esp_eth_ioctl(356)` / Ethernet parada
+
+Quer dizer que o driver do LAN8720 não subiu (o `ETH.begin()` falhou). Desde a
+v1.2.1 o firmware procura o endereço do PHY sozinho (ver acima). Se mesmo assim
+a serial mostrar `LAN8720 nao respondeu em nenhum endereco`, o problema é de
+hardware: alimentação do módulo ou clock de 50 MHz (GPIO0, enable no GPIO16).
