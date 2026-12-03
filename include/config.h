@@ -55,7 +55,8 @@
 //  LAN8720 (RMII) - pinos de dados são fixos no ESP32:
 //  TX0=19 TX1=22 TX_EN=21 RX0=25 RX1=26 CRS_DV=27 MDC=23 MDIO=18
 // ============================================================================
-#define ETH_PHY_ADDR_CFG   1                    // tente 0 se o PHY não for detectado
+#define ETH_PHY_ADDR_CFG   1                    // 1º endereço tentado; se o PHY não responder o
+                                                // firmware tenta 0-3 sozinho e salva o que funcionar
 #define ETH_PHY_POWER_PIN  16                   // enable do oscilador de 50 MHz
 #define ETH_MDC_PIN        23
 #define ETH_MDIO_PIN       18

@@ -9,6 +9,8 @@
 #include <WebSocketsServer.h>
 #include <WiFi.h>
 #include <Update.h>
+#include <Preferences.h>
+#include <esp_attr.h>
 
 #include <algorithm>
 #include <vector>
@@ -25,6 +27,8 @@ static WebServer        http(HTTP_PORT);
 
 static volatile bool netLink = false;
 static volatile bool netHasIp = false;
+static bool          ethStarted = false;   // driver do LAN8720 subiu (sem ele, nada de ETH.*)
+static int8_t        ethPhyAddr = -1;      // endereço em que o LAN8720 respondeu
 
 static bool     authorized[WEBSOCKETS_SERVER_CLIENT_MAX] = {};
 static uint8_t  clientCount       = 0;
@@ -57,15 +61,29 @@ static uint32_t wifiLastAttempt   = 0;
 //  Interface de rede ativa
 // ----------------------------------------------------------------------------
 
-static IPAddress netIp()  { return wifiMode ? WiFi.localIP() : ETH.localIP(); }
-static String    netMac() { return wifiMode ? WiFi.macAddress() : ETH.macAddress(); }
-static int       netMbps() { return (!wifiMode && netLink) ? ETH.linkSpeed() : 0; }
+// ETH.* com o driver parado gera "esp_eth_ioctl(356)": só chama se ethStarted.
+static bool      netUp()      { return wifiMode || ethStarted; }
+static IPAddress netIp()      { return !netUp() ? IPAddress() : wifiMode ? WiFi.localIP() : ETH.localIP(); }
+static IPAddress netSubnet()  { return !netUp() ? IPAddress() : wifiMode ? WiFi.subnetMask() : ETH.subnetMask(); }
+static IPAddress netGateway() { return !netUp() ? IPAddress() : wifiMode ? WiFi.gatewayIP() : ETH.gatewayIP(); }
+static IPAddress netDns()     { return !netUp() ? IPAddress() : wifiMode ? WiFi.dnsIP() : ETH.dnsIP(); }
+static String    netMac()     { return !netUp() ? String("") : wifiMode ? WiFi.macAddress() : ETH.macAddress(); }
+static int       netMbps()    { return (!wifiMode && ethStarted && netLink) ? ETH.linkSpeed() : 0; }
+static String    ipOrEmpty(IPAddress ip) { return netHasIp ? ip.toString() : String(""); }
 
+// Rede em uso (o que o DHCP entregou ou o IP fixo), para status e serial.
 static void fillNet(JsonDocument& doc) {
     doc["net_mode"]  = net_config::modeName(net_config::get().mode);
+    doc["eth_ok"]    = ethStarted;
+    doc["phy_addr"]  = ethPhyAddr;
+    doc["mac"]       = netMac();
+    doc["static_ip"] = net_config::get().staticIp;
     doc["link"]      = (bool)netLink;
-    doc["ip"]        = netHasIp ? netIp().toString() : String("");
     doc["link_mbps"] = netMbps();
+    doc["ip"]        = ipOrEmpty(netIp());
+    doc["subnet"]    = ipOrEmpty(netSubnet());
+    doc["gateway"]   = ipOrEmpty(netGateway());
+    doc["dns"]       = ipOrEmpty(netDns());
     if (wifiMode) {
         doc["ssid"] = net_config::get().wifiSsid;
         doc["rssi"] = netLink ? WiFi.RSSI() : 0;
@@ -108,10 +126,7 @@ static void fillStatus(JsonDocument& doc) {
     doc["board"]        = board::name();
     doc["mode"]         = autoMode ? "auto" : "manual";
     doc["switch_pulse"] = pulseSwitch;
-    doc["mac"]          = netMac();
     fillNet(doc);
-    doc["ip"]           = netIp().toString();
-    doc["static_ip"]    = net_config::get().staticIp;
     doc["uptime_s"]     = millis() / 1000;
     doc["clients"]      = clientCount;
     doc["heap"]         = ESP.getFreeHeap();
@@ -248,9 +263,12 @@ static void onNetEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
             break;
         case ARDUINO_EVENT_ETH_GOT_IP:
             setLink(true, true);
-            Serial.printf("[ETH] IP %s  MAC %s  %d Mbps %s\n",
-                          ETH.localIP().toString().c_str(), ETH.macAddress().c_str(),
-                          ETH.linkSpeed(), ETH.fullDuplex() ? "full" : "half");
+            Serial.printf("[ETH] %s: IP %s  mascara %s  gateway %s  DNS %s\n",
+                          net_config::get().staticIp ? "IP fixo" : "DHCP",
+                          ETH.localIP().toString().c_str(), ETH.subnetMask().toString().c_str(),
+                          ETH.gatewayIP().toString().c_str(), ETH.dnsIP().toString().c_str());
+            Serial.printf("[ETH] MAC %s  %d Mbps %s  PHY %d\n", ETH.macAddress().c_str(),
+                          ETH.linkSpeed(), ETH.fullDuplex() ? "full" : "half", ethPhyAddr);
             break;
         case ARDUINO_EVENT_ETH_DISCONNECTED:
             setLink(false, false);
@@ -306,6 +324,8 @@ static void wifiConnect() {
     wifiLastAttempt = millis();
 }
 
+static void startEthernet();   // definida mais abaixo (descoberta do PHY)
+
 static void startNetwork() {
     const net_config::Config& cfg = net_config::get();
     wifiMode = cfg.mode == net_config::Mode::WIFI;
@@ -332,9 +352,10 @@ static void startNetwork() {
     }
 
     WiFi.mode(WIFI_OFF);
-    if (!ETH.begin(ETH_PHY_ADDR_CFG, ETH_PHY_POWER_PIN, ETH_MDC_PIN, ETH_MDIO_PIN,
-                   ETH_PHY_LAN8720, ETH_CLK_MODE_CFG)) {
-        Serial.println("[ETH] falha ao iniciar o LAN8720 - verifique PHY addr/clock");
+    startEthernet();          // descobre o endereço do PHY (pode reiniciar)
+    if (!ethStarted) {
+        // segue sem rede: relés desligados, serial (USB) continua respondendo
+        return;
     }
     if (cfg.staticIp) {
         ETH.config(cfg.ip, cfg.gateway, cfg.subnet, cfg.dns);
@@ -861,18 +882,78 @@ static void serialLoop() {
             scheduleRestart(200);
         } else if (line == "rede") {
             const net_config::Config& c = net_config::get();
-            Serial.printf("[CFG] rede=%s ssid=\"%s\" %s ip=%s gw=%s mask=%s dns=%s host=%s id=%s | atual %s\n",
+            Serial.printf("[CFG] salvo: rede=%s ssid=\"%s\" %s ip=%s gw=%s mask=%s dns=%s host=%s id=%s\n",
                           net_config::modeName(c.mode), c.wifiSsid.c_str(),
                           c.staticIp ? "fixo" : "dhcp", c.ip.toString().c_str(),
                           c.gateway.toString().c_str(), c.subnet.toString().c_str(),
-                          c.dns.toString().c_str(), c.hostname.c_str(), c.deviceId.c_str(),
-                          netIp().toString().c_str());
+                          c.dns.toString().c_str(), c.hostname.c_str(), c.deviceId.c_str());
+            if (!netUp()) {
+                Serial.println("[CFG] em uso: Ethernet parada (LAN8720 nao iniciou)");
+            } else {
+                Serial.printf("[CFG] em uso: %s link %s  ip=%s gw=%s mask=%s dns=%s  mac=%s  phy=%d\n",
+                              wifiMode ? "wifi" : "eth", netLink ? "ok" : "sem conexao",
+                              ipOrEmpty(netIp()).c_str(), ipOrEmpty(netGateway()).c_str(),
+                              ipOrEmpty(netSubnet()).c_str(), ipOrEmpty(netDns()).c_str(),
+                              netMac().c_str(), ethPhyAddr);
+            }
         } else if (line.length()) {
             Serial.println("[?] comandos: JSON {\"cmd\":...} | rede | reset-rede");
         }
         line     = "";
         overflow = false;
     }
+}
+
+// ----------------------------------------------------------------------------
+//  Início do LAN8720 com descoberta do endereço do PHY
+// ----------------------------------------------------------------------------
+//  O endereço do LAN8720 (0 ou 1, pelo pino PHYAD0) varia de placa para placa.
+//  O ETH.begin() do core 2.0.x não aceita autodetecção e não pode ser chamado de
+//  novo depois de falhar, então cada boot tenta um endereço: se falhar, grava o
+//  próximo na NVS e reinicia. O que funcionar fica salvo. A memória RTC (mantida
+//  no ESP.restart, perdida ao desenergizar) evita reiniciar para sempre: depois
+//  de tentar 0 a 3 o módulo sobe sem rede e avisa na serial.
+
+static constexpr uint32_t PHY_SCAN_MAGIC = 0x4C4F4B49;   // "LOKI"
+RTC_NOINIT_ATTR static uint32_t phyScanMagic;
+RTC_NOINIT_ATTR static uint8_t  phyScanTried;             // bit n = endereço n já tentado
+
+static void startEthernet() {
+    Preferences prefs;
+    prefs.begin("eth", false);
+    uint8_t addr = prefs.getUChar("phy", ETH_PHY_ADDR_CFG) & 0x03;
+
+    if (phyScanMagic != PHY_SCAN_MAGIC) {   // energizou agora: começa do salvo
+        phyScanMagic = PHY_SCAN_MAGIC;
+        phyScanTried = 0;
+    }
+    phyScanTried |= 1 << addr;
+
+    Serial.printf("[ETH] iniciando LAN8720 no endereco PHY %u\n", addr);
+    if (ETH.begin(addr, ETH_PHY_POWER_PIN, ETH_MDC_PIN, ETH_MDIO_PIN,
+                  ETH_PHY_LAN8720, ETH_CLK_MODE_CFG)) {
+        ethStarted   = true;
+        ethPhyAddr   = addr;
+        phyScanTried = 0;
+        if (prefs.getUChar("phy", 0xFF) != addr) prefs.putUChar("phy", addr);
+        prefs.end();
+        return;
+    }
+
+    for (uint8_t next = 0; next < 4; next++) {
+        if (phyScanTried & (1 << next)) continue;
+        Serial.printf("[ETH] LAN8720 nao respondeu no endereco %u - tentando %u (reiniciando)\n", addr, next);
+        prefs.putUChar("phy", next);
+        prefs.end();
+        Serial.flush();
+        delay(200);
+        ESP.restart();
+    }
+
+    prefs.end();
+    phyScanTried = 0;
+    Serial.println("[ETH] LAN8720 nao respondeu em nenhum endereco (0-3). Verifique a alimentacao "
+                   "do modulo e o clock de 50 MHz (GPIO0, enable no GPIO16). Rede desativada.");
 }
 
 // ----------------------------------------------------------------------------

@@ -81,9 +81,10 @@ async function api(path,opt={}){opt.headers=Object.assign(hdr(),opt.headers||{})
  if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
 async function loadStatus(){try{const s=await api('/status');msg('authMsg','Conectado',true);
  const rows=[['Modo','<span class="badge '+s.mode+'">'+(s.mode=='auto'?'automático':'manual')+'</span>'],
- ['Chave em PULSA',s.switch_pulse?'sim':'não'],['Firmware',s.version],['ID',s.device_id],['Hostname',s.device],
- ['Interface',s.net_mode=='wifi'?'Wi-Fi '+(s.ssid||'')+(s.link?' ('+s.rssi+' dBm)':' (desconectado)'):'Ethernet'+(s.link?' '+s.link_mbps+' Mbps':' (sem link)')],
- ['IP',s.ip+(s.static_ip?' (fixo)':' (DHCP)')],['MAC',s.mac],
+ ['Chave em PULSA',s.switch_pulse?'sim':'não'],['Firmware',s.version],['Placa',s.board||'—'],['ID',s.device_id],['Hostname',s.device],
+ ['Interface',s.net_mode=='wifi'?'Wi-Fi '+(s.ssid||'')+(s.link?' ('+s.rssi+' dBm)':' (desconectado)'):s.eth_ok===false?'Ethernet parada (LAN8720 não iniciou)':'Ethernet'+(s.link?' '+s.link_mbps+' Mbps':' (sem link)')],
+ ['IP',(s.ip||'—')+(s.static_ip?' (fixo)':' (DHCP)')],['Máscara',s.subnet||'—'],['Gateway',s.gateway||'—'],
+ ['DNS',s.dns||'—'],['MAC',s.mac],['Endereço PHY',s.phy_addr],
  ['Clientes WebSocket',s.clients],['Uptime',s.uptime_s+' s'],['Heap livre',s.heap+' B'],
  ['Relés',s.relays.map((v,i)=>(i+1)+':'+(v?'ON':'off')).join('  ')]];
  $('st').innerHTML=rows.map(r=>'<tr><td>'+r[0]+'</td><td>'+r[1]+'</td></tr>').join('')}catch(e){}}

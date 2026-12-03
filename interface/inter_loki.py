@@ -677,8 +677,9 @@ class App(tk.Tk):
             self.indicadores[i].config(text="não existe", background=CINZA)
 
     def mostrar_rede(self, m):
-        """m: mensagem "net" ou "status" (net_mode, link, ip, link_mbps, ssid, rssi)."""
-        link, ip = m.get("link"), m.get("ip")
+        """m: mensagem "net" ou "status" (net_mode, link, ip, subnet, gateway, dns,
+        link_mbps, eth_ok, ssid, rssi)."""
+        link, ip, mbps = m.get("link"), m.get("ip"), m.get("link_mbps")
         if m.get("net_mode") == "wifi":
             ssid = m.get("ssid") or "?"
             if not link:
@@ -687,15 +688,22 @@ class App(tk.Tk):
                 self.lb_rede.config(text=f'Wi-Fi "{ssid}": aguardando IP', foreground=AMARELO)
             else:
                 self.lb_rede.config(text=f'Wi-Fi "{ssid}" - {m.get("rssi", "?")} dBm', foreground=VERDE)
+        elif m.get("eth_ok") is False:
+            self.lb_rede.config(text="Ethernet parada: LAN8720 não iniciou (veja o monitor serial)",
+                                foreground="red")
+        elif not link:
+            self.lb_rede.config(text="Ethernet: sem link (cabo desconectado?)", foreground="red")
+        elif not ip or ip == "0.0.0.0":
+            self.lb_rede.config(text=f"Ethernet {mbps or '?'} Mbps, aguardando IP", foreground=AMARELO)
         else:
-            mbps = m.get("link_mbps")
-            if not link:
-                self.lb_rede.config(text="Ethernet: sem link (cabo desconectado?)", foreground="red")
-            elif not ip or ip == "0.0.0.0":
-                self.lb_rede.config(text=f"Ethernet {mbps or '?'} Mbps, aguardando IP", foreground=AMARELO)
-            else:
-                self.lb_rede.config(text=f"Ethernet - {mbps or '?'} Mbps", foreground=VERDE)
-        self.lb_ip.config(text=ip if ip and ip != "0.0.0.0" else "—")
+            self.lb_rede.config(text=f"Ethernet - {mbps or '?'} Mbps", foreground=VERDE)
+        if ip and ip != "0.0.0.0":
+            tipo = "fixo" if m.get("static_ip") else "DHCP"
+            extra = "  ".join(f"{t} {m[k]}" for k, t in (("subnet", "máscara"), ("gateway", "gateway"),
+                                                          ("dns", "DNS")) if m.get(k))
+            self.lb_ip.config(text=f"{ip} ({tipo})" + (f"   {extra}" if extra else ""))
+        else:
+            self.lb_ip.config(text="—")
         self.ip_atual = ip if link and ip and ip != "0.0.0.0" else None
         if self.ip_atual:
             self.lb_acesso.config(text=f"Página de manutenção:  http://{self.ip_atual}/\n"
@@ -707,8 +715,6 @@ class App(tk.Tk):
         self.mostrar_modo(s.get("mode"), s.get("switch_pulse"))
         self.mostrar_reles(s.get("relays", []))
         self.mostrar_rede(s)
-        if s.get("ip") and s.get("ip") != "0.0.0.0":
-            self.lb_ip.config(text=f"{s['ip']} ({'fixo' if s.get('static_ip') else 'DHCP'})")
         self.lb_fw.config(text=f"v{s.get('version', '?')}")
         self.lb_id.config(text=s.get("device_id", "—"))
         self.lb_host.config(text=f"{s.get('device', '?')}  /  {s.get('mac', '?')}")
@@ -1012,7 +1018,9 @@ class App(tk.Tk):
                 self.mostrar_redes_wifi(msg.get("networks", []))
             elif tipo == "net":
                 self.mostrar_rede(msg)
-                self.escrever_log("[rede] " + (f"IP {msg.get('ip')}" if msg.get("ip") else
+                self.escrever_log("[rede] " + (f"IP {msg.get('ip')} máscara {msg.get('subnet')} "
+                                               f"gateway {msg.get('gateway')} DNS {msg.get('dns')}"
+                                               if msg.get("ip") else
                                                "link ok" if msg.get("link") else "link perdido"))
             elif tipo == "config":
                 self.mostrar_config(msg)
