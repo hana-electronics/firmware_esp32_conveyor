@@ -1,5 +1,6 @@
-// Inter Loki - controlador de relés via Ethernet
-// ESP32 DevKit + LAN8720 (RMII). Comandos em tempo real via WebSocket (JSON).
+// Inter Loki - controlador de relés via Ethernet ou Wi-Fi
+// ESP32 DevKit + LAN8720 externo ou WT32-ETH01 (LAN8720 integrado), detectado
+// no boot (board.h), ou Wi-Fi interno. Comandos em tempo real via WebSocket (JSON).
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -9,6 +10,10 @@
 #include <WiFi.h>
 #include <Update.h>
 
+#include <algorithm>
+#include <vector>
+
+#include "board.h"
 #include "config.h"
 #include "net_config.h"
 #include "relays.h"
@@ -18,8 +23,8 @@
 static WebSocketsServer ws(WS_PORT);
 static WebServer        http(HTTP_PORT);
 
-static volatile bool ethLink = false;
-static volatile bool ethHasIp = false;
+static volatile bool netLink = false;
+static volatile bool netHasIp = false;
 
 static bool     authorized[WEBSOCKETS_SERVER_CLIENT_MAX] = {};
 static uint8_t  clientCount       = 0;
@@ -29,13 +34,43 @@ static bool     failsafeTripped   = false;
 
 // Chave seletora (valores já com debounce)
 static bool     autoMode          = false;   // chave em LIGA
-static bool     pulseSwitch       = false;   // chave em PULSA (ação ainda não definida)
+static bool     pulseSwitch       = false;   // chave em PULSA (reinicia a ESP32)
 
 static uint32_t restartAt         = 0;       // != 0: reinicia quando millis() passar disso
 static volatile bool netDirty     = false;   // evento de rede a reportar na serial
 
 // Destino das respostas: número do cliente WebSocket ou a serial (USB).
 static constexpr uint8_t SERIAL_CLIENT = 0xFF;
+
+// Interface de rede escolhida na configuração (fixa até reiniciar).
+static bool wifiMode = false;
+
+// Busca de redes Wi-Fi (assíncrona, tratada no loop)
+static bool     scanActive        = false;
+static bool     scanRadioTemp     = false;   // rádio ligado só para a busca (modo Ethernet)
+static bool     scanReplySerial   = false;   // responder pela serial ao terminar
+static String   scanReplyId;                  // "id" do comando serial (JSON), vazio = sem id
+static String   scanResult        = "[]";    // última lista (JSON array)
+static uint32_t wifiLastAttempt   = 0;
+
+// ----------------------------------------------------------------------------
+//  Interface de rede ativa
+// ----------------------------------------------------------------------------
+
+static IPAddress netIp()  { return wifiMode ? WiFi.localIP() : ETH.localIP(); }
+static String    netMac() { return wifiMode ? WiFi.macAddress() : ETH.macAddress(); }
+static int       netMbps() { return (!wifiMode && netLink) ? ETH.linkSpeed() : 0; }
+
+static void fillNet(JsonDocument& doc) {
+    doc["net_mode"]  = net_config::modeName(net_config::get().mode);
+    doc["link"]      = (bool)netLink;
+    doc["ip"]        = netHasIp ? netIp().toString() : String("");
+    doc["link_mbps"] = netMbps();
+    if (wifiMode) {
+        doc["ssid"] = net_config::get().wifiSsid;
+        doc["rssi"] = netLink ? WiFi.RSSI() : 0;
+    }
+}
 
 // ----------------------------------------------------------------------------
 //  Utilitários
@@ -50,9 +85,12 @@ static String stateJson(const char* type) {
     JsonDocument doc;
     doc["type"] = type;
     if (strcmp(type, "hello") == 0) {
-        doc["device"]  = net_config::get().hostname;
-        doc["version"] = FIRMWARE_VERSION;
-        doc["mac"]     = ETH.macAddress();
+        doc["device"]    = net_config::get().hostname;
+        doc["device_id"] = net_config::get().deviceId;
+        doc["version"]   = FIRMWARE_VERSION;
+        doc["board"]     = board::name();
+        doc["mac"]       = netMac();
+        doc["net_mode"]  = net_config::modeName(net_config::get().mode);
     }
     doc["mode"]         = autoMode ? "auto" : "manual";
     doc["switch_pulse"] = pulseSwitch;
@@ -65,14 +103,15 @@ static String stateJson(const char* type) {
 // Status completo do firmware (HTTP /status e comando WebSocket "status").
 static void fillStatus(JsonDocument& doc) {
     doc["device"]       = net_config::get().hostname;
+    doc["device_id"]    = net_config::get().deviceId;
     doc["version"]      = FIRMWARE_VERSION;
+    doc["board"]        = board::name();
     doc["mode"]         = autoMode ? "auto" : "manual";
     doc["switch_pulse"] = pulseSwitch;
-    doc["mac"]          = ETH.macAddress();
-    doc["ip"]           = ETH.localIP().toString();
+    doc["mac"]          = netMac();
+    fillNet(doc);
+    doc["ip"]           = netIp().toString();
     doc["static_ip"]    = net_config::get().staticIp;
-    doc["link"]         = (bool)ethLink;
-    doc["link_mbps"]    = ethLink ? ETH.linkSpeed() : 0;
     doc["uptime_s"]     = millis() / 1000;
     doc["clients"]      = clientCount;
     doc["heap"]         = ESP.getFreeHeap();
@@ -103,8 +142,9 @@ static bool tokenFromUrlOk(const char* url) {
 
 static void updateLedState() {
     using status_led::State;
-    if (!ethLink)            status_led::setState(State::NO_LINK);
-    else if (!ethHasIp)      status_led::setState(State::WAITING_IP);
+    if (!netLink)            status_led::setState(State::NO_LINK);
+    else if (!netHasIp)      status_led::setState(State::WAITING_IP);
+    else if (wifiMode)       status_led::setState(State::CONNECTED_WIFI);
     else                     status_led::setState(State::CONNECTED);
     status_led::setAuto(autoMode);
 }
@@ -115,7 +155,7 @@ static void updateLedState() {
 //  LIGA    (GPIO13 em LOW): modo automático - relés comandados pela rede.
 //  DESLIGA (ambos em HIGH): modo manual - comandos da rede bloqueados e
 //                           todos os relés mantidos desligados.
-//  PULSA   (GPIO17 em LOW): lido e reportado; ação ainda não definida.
+//  PULSA   (GPIO17 em LOW): reinicia a ESP32 (relés desligados antes).
 
 struct DebouncedInput {
     uint8_t  pin;
@@ -124,8 +164,9 @@ struct DebouncedInput {
     uint32_t since;
 };
 
-static DebouncedInput swAuto  = {SWITCH_AUTO_PIN, false, false, 0};
-static DebouncedInput swPulse = {SWITCH_PULSE_PIN, false, false, 0};
+// Pinos preenchidos em switchBegin(), conforme a placa detectada.
+static DebouncedInput swAuto  = {0, false, false, 0};
+static DebouncedInput swPulse = {0, false, false, 0};
 
 static bool contactClosed(uint8_t pin) { return digitalRead(pin) == LOW; }
 
@@ -144,10 +185,16 @@ static bool debounce(DebouncedInput& in) {
 }
 
 static void switchBegin() {
-    pinMode(SWITCH_AUTO_PIN, INPUT_PULLUP);
-    pinMode(SWITCH_PULSE_PIN, INPUT_PULLUP);
+    swAuto.pin  = board::pins().switchAuto;
+    swPulse.pin = board::pins().switchPulse;
+    for (uint8_t pin : {swAuto.pin, swPulse.pin}) {
+        if (pin == board::NO_PIN) continue;
+        // GPIO34-39 não têm pull-up interno: depende do pull-up externo.
+        pinMode(pin, GPIO_IS_VALID_OUTPUT_GPIO(pin) ? INPUT_PULLUP : INPUT);
+    }
     delay(5);
     for (DebouncedInput* in : {&swAuto, &swPulse}) {
+        if (in->pin == board::NO_PIN) continue;   // estável = solto
         in->raw = in->stable = contactClosed(in->pin);
         in->since = millis();
     }
@@ -163,47 +210,80 @@ static void switchLoop() {
         if (!autoMode) relays::setAll(false);
         stateDirty = true;   // avisa os clientes da troca de modo
     }
-    if (debounce(swPulse)) {
+    // WT32-ETH01: chave PULSA no EN, reinicia por hardware (sem leitura aqui).
+    if (swPulse.pin != board::NO_PIN && debounce(swPulse)) {
         pulseSwitch = swPulse.stable;
         Serial.printf("[CHAVE] pulso %s\n", pulseSwitch ? "acionado" : "solto");
         stateDirty = true;
-        // TODO: definir a ação da posição PULSA.
+        // Só na transição solto -> acionado: chave já em PULSA no boot não reinicia
+        // (evita ciclo de resets se o contato travar).
+        if (pulseSwitch && restartAt == 0) {
+            Serial.println("[CHAVE] PULSA acionada - reiniciando a ESP32");
+            scheduleRestart(300);   // relés desligados antes do reset (ver loop)
+        }
     }
 }
 
 // ----------------------------------------------------------------------------
-//  Ethernet
+//  Rede: Ethernet ou Wi-Fi (só uma ativa, escolhida na configuração)
 // ----------------------------------------------------------------------------
 
-static void onNetEvent(WiFiEvent_t event) {
+static void setLink(bool link, bool hasIp) {
+    if (netLink == link && netHasIp == hasIp) return;
+    netLink  = link;
+    netHasIp = hasIp;
+    netDirty = true;
+}
+
+static void onNetEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     switch (event) {
+        // ---- Ethernet
         case ARDUINO_EVENT_ETH_START:
             ETH.setHostname(net_config::get().hostname.c_str());
             Serial.println("[ETH] iniciado");
             break;
         case ARDUINO_EVENT_ETH_CONNECTED:
-            ethLink = true;
-            netDirty = true;
+            setLink(true, false);
             Serial.println("[ETH] link ok");
             break;
         case ARDUINO_EVENT_ETH_GOT_IP:
-            ethHasIp = true;
-            netDirty = true;
+            setLink(true, true);
             Serial.printf("[ETH] IP %s  MAC %s  %d Mbps %s\n",
                           ETH.localIP().toString().c_str(), ETH.macAddress().c_str(),
                           ETH.linkSpeed(), ETH.fullDuplex() ? "full" : "half");
             break;
         case ARDUINO_EVENT_ETH_DISCONNECTED:
-            ethLink = false;
-            ethHasIp = false;
-            netDirty = true;
+            setLink(false, false);
             Serial.println("[ETH] link perdido");
             break;
         case ARDUINO_EVENT_ETH_STOP:
-            ethLink = false;
-            ethHasIp = false;
-            netDirty = true;
+            setLink(false, false);
             Serial.println("[ETH] parado");
+            break;
+
+        // ---- Wi-Fi (ignorado no modo Ethernet: lá o rádio só liga para buscar redes)
+        case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+            if (!wifiMode) break;
+            setLink(true, false);
+            Serial.printf("[WIFI] conectado a \"%s\"\n", net_config::get().wifiSsid.c_str());
+            break;
+        case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+            if (!wifiMode) break;
+            setLink(true, true);
+            Serial.printf("[WIFI] IP %s  MAC %s  %d dBm\n", WiFi.localIP().toString().c_str(),
+                          WiFi.macAddress().c_str(), WiFi.RSSI());
+            break;
+        case ARDUINO_EVENT_WIFI_STA_LOST_IP:
+            if (!wifiMode) break;
+            setLink(netLink, false);
+            Serial.println("[WIFI] IP perdido");
+            break;
+        case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+            if (!wifiMode) break;
+            if (netLink) {
+                Serial.printf("[WIFI] desconectado (motivo %u)\n", info.wifi_sta_disconnected.reason);
+            }
+            setLink(false, false);
             break;
         default:
             break;
@@ -213,13 +293,145 @@ static void onNetEvent(WiFiEvent_t event) {
 // Evento de rede na serial (para o programa do PC): {"type":"net",...}
 static String netJson() {
     JsonDocument doc;
-    doc["type"]      = "net";
-    doc["link"]      = (bool)ethLink;
-    doc["ip"]        = ethHasIp ? ETH.localIP().toString() : String("");
-    doc["link_mbps"] = ethLink ? ETH.linkSpeed() : 0;
+    doc["type"] = "net";
+    fillNet(doc);
     String out;
     serializeJson(doc, out);
     return out;
+}
+
+static void wifiConnect() {
+    const net_config::Config& cfg = net_config::get();
+    WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPassword.length() ? cfg.wifiPassword.c_str() : nullptr);
+    wifiLastAttempt = millis();
+}
+
+static void startNetwork() {
+    const net_config::Config& cfg = net_config::get();
+    wifiMode = cfg.mode == net_config::Mode::WIFI;
+    WiFi.onEvent(onNetEvent);
+
+    if (wifiMode) {
+        WiFi.persistent(false);                // SSID/senha ficam na NVS do próprio firmware
+        WiFi.setHostname(cfg.hostname.c_str());
+        WiFi.mode(WIFI_STA);
+        WiFi.setAutoReconnect(true);
+        if (cfg.staticIp) {
+            WiFi.config(cfg.ip, cfg.gateway, cfg.subnet, cfg.dns);
+            Serial.printf("[WIFI] IP fixo %s\n", cfg.ip.toString().c_str());
+        } else {
+            Serial.println("[WIFI] DHCP");
+        }
+        if (cfg.wifiSsid.isEmpty()) {
+            Serial.println("[WIFI] nenhuma rede configurada - use config_set ou reset-rede");
+            return;
+        }
+        Serial.printf("[WIFI] conectando a \"%s\"...\n", cfg.wifiSsid.c_str());
+        wifiConnect();
+        return;
+    }
+
+    WiFi.mode(WIFI_OFF);
+    if (!ETH.begin(ETH_PHY_ADDR_CFG, ETH_PHY_POWER_PIN, ETH_MDC_PIN, ETH_MDIO_PIN,
+                   ETH_PHY_LAN8720, ETH_CLK_MODE_CFG)) {
+        Serial.println("[ETH] falha ao iniciar o LAN8720 - verifique PHY addr/clock");
+    }
+    if (cfg.staticIp) {
+        ETH.config(cfg.ip, cfg.gateway, cfg.subnet, cfg.dns);
+        Serial.printf("[ETH] IP fixo %s\n", cfg.ip.toString().c_str());
+    } else {
+        Serial.println("[ETH] DHCP");
+    }
+}
+
+// Nova tentativa periódica: o auto-reconnect do core não cobre todos os
+// motivos (ex.: senha errada, roteador fora do ar por muito tempo).
+static void wifiLoop() {
+    if (!wifiMode || scanActive || net_config::get().wifiSsid.isEmpty()) return;
+    if (WiFi.isConnected()) {
+        wifiLastAttempt = millis();
+        return;
+    }
+    if (millis() - wifiLastAttempt >= WIFI_RETRY_MS) {
+        Serial.println("[WIFI] tentando reconectar...");
+        WiFi.disconnect();
+        wifiConnect();
+    }
+}
+
+// ---- Busca de redes Wi-Fi ----------------------------------------------------
+//  Assíncrona: começa em startWifiScan() e termina em scanLoop(). No modo
+//  Ethernet o rádio liga só durante a busca.
+
+static bool startWifiScan() {
+    if (scanActive) return true;
+    if (WiFi.getMode() == WIFI_OFF) {
+        WiFi.mode(WIFI_STA);
+        scanRadioTemp = true;
+    }
+    if (WiFi.scanNetworks(true) == WIFI_SCAN_FAILED) {
+        if (scanRadioTemp) {
+            WiFi.mode(WIFI_OFF);
+            scanRadioTemp = false;
+        }
+        return false;
+    }
+    scanActive = true;
+    Serial.println("[WIFI] procurando redes...");
+    return true;
+}
+
+static void scanLoop() {
+    if (!scanActive) return;
+    const int16_t n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING) return;
+    scanActive = false;
+
+    // Uma entrada por SSID (a de sinal mais forte), em ordem de sinal.
+    struct Net { String ssid; int32_t rssi; bool secure; };
+    std::vector<Net> nets;
+    for (int16_t i = 0; i < n; i++) {
+        const String ssid = WiFi.SSID(i);
+        if (ssid.isEmpty()) continue;   // rede oculta
+        const int32_t rssi = WiFi.RSSI(i);
+        bool dup = false;
+        for (Net& x : nets) {
+            if (x.ssid == ssid) {
+                if (rssi > x.rssi) x.rssi = rssi;
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) nets.push_back({ssid, rssi, WiFi.encryptionType(i) != WIFI_AUTH_OPEN});
+    }
+    WiFi.scanDelete();
+    std::sort(nets.begin(), nets.end(), [](const Net& a, const Net& b) { return a.rssi > b.rssi; });
+
+    JsonDocument list;
+    JsonArray    arr = list.to<JsonArray>();
+    for (const Net& x : nets) {
+        if (arr.size() >= 20) break;
+        JsonObject o = arr.add<JsonObject>();
+        o["ssid"]   = x.ssid;
+        o["rssi"]   = x.rssi;
+        o["secure"] = x.secure;
+    }
+    if (scanRadioTemp) {
+        WiFi.mode(WIFI_OFF);
+        scanRadioTemp = false;
+    }
+
+    scanResult = "";
+    serializeJson(list, scanResult);
+    Serial.printf("[WIFI] %u rede(s) encontrada(s)\n", (unsigned)arr.size());
+
+    if (scanReplySerial) {
+        scanReplySerial = false;
+        String out = "{\"type\":\"wifi_scan\",";
+        if (scanReplyId.length()) out += "\"id\":" + scanReplyId + ",";
+        out += "\"networks\":" + scanResult + "}";
+        Serial.println(out);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -234,6 +446,10 @@ static void fillConfig(JsonDocument& doc) {
     doc["subnet"]    = c.subnet.toString();
     doc["dns"]       = c.dns.toString();
     doc["hostname"]  = c.hostname;   // o token nunca é devolvido
+    doc["net_mode"]  = net_config::modeName(c.mode);
+    doc["wifi_ssid"] = c.wifiSsid;   // a senha nunca é devolvida
+    doc["wifi_has_password"] = c.wifiPassword.length() > 0;
+    doc["device_id"] = c.deviceId;
 }
 
 static bool parseIp(JsonVariantConst v, IPAddress& out) {
@@ -252,6 +468,19 @@ static bool applyConfig(JsonVariantConst body, String& error) {
     }
     if (body["hostname"].is<const char*>()) c.hostname = body["hostname"].as<const char*>();
     if (body["token"].is<const char*>())    c.token    = body["token"].as<const char*>();
+    if (body["device_id"].is<const char*>()) c.deviceId = body["device_id"].as<const char*>();
+    if (!body["net_mode"].isNull() && !net_config::parseMode(body["net_mode"] | "", c.mode)) {
+        error = "net_mode invalido (eth ou wifi)";
+        return false;
+    }
+    // Wi-Fi: sem "wifi_password" a senha salva é mantida, a não ser que a rede
+    // mude (rede nova sem senha = rede aberta). "wifi_password":"" apaga a senha.
+    if (body["wifi_ssid"].is<const char*>()) {
+        const String ssid = body["wifi_ssid"].as<const char*>();
+        if (ssid != c.wifiSsid && !body["wifi_password"].is<const char*>()) c.wifiPassword = "";
+        c.wifiSsid = ssid;
+    }
+    if (body["wifi_password"].is<const char*>()) c.wifiPassword = body["wifi_password"].as<const char*>();
     if (!net_config::save(c, error)) return false;
     Serial.println("[CFG] configuracao de rede salva - reiniciando");
     return true;
@@ -269,20 +498,23 @@ static bool applyConfig(JsonVariantConst body, String& error) {
 //    {"id":6,"cmd":"ping"}
 //  Só pela serial (USB):
 //    {"cmd":"config_get"}
-//    {"cmd":"config_set","static_ip":true,"ip":"...","gateway":"...","subnet":"...",
-//                        "dns":"...","hostname":"...","token":"..."}   (reinicia)
+//    {"cmd":"config_set","net_mode":"wifi","wifi_ssid":"...","wifi_password":"...",
+//                        "static_ip":true,"ip":"...","gateway":"...","subnet":"...",
+//                        "dns":"...","hostname":"...","token":"...","device_id":"..."}  (reinicia)
 //    {"cmd":"config_reset"}                                            (reinicia)
+//    {"cmd":"wifi_scan"}                                               (procura redes)
 //    {"cmd":"restart"}
 //  Relés numerados de 1 a N. "id" é opcional e volta na resposta.
 //
 //  Saída:
 //    {"type":"ack","id":1,"ok":true}
 //    {"type":"error","id":1,"error":"..."}   ("modo manual" se a chave não está em LIGA)
-//    {"type":"pong","id":6,"device":"...","version":"...","mode":"auto"}
+//    {"type":"pong","id":6,"device":"...","device_id":"...","version":"...","mode":"auto"}
 //    {"type":"status","id":5,"mode":"auto","version":"...",...}   (resposta ao "status")
-//    {"type":"config","static_ip":false,"ip":"...",...}           (resposta ao "config_get")
+//    {"type":"config","net_mode":"eth","static_ip":false,...}     (resposta ao "config_get")
+//    {"type":"wifi_scan","networks":[{"ssid":"...","rssi":-60,"secure":true}]}
 //    {"type":"state","mode":"auto","switch_pulse":false,"relays":[...]}   (a cada mudança)
-//    {"type":"net","link":true,"ip":"...","link_mbps":100}        (só serial, a cada evento)
+//    {"type":"net","net_mode":"eth","link":true,"ip":"...","link_mbps":100}  (só serial)
 //    {"type":"hello",...,"relays":[...]}                          (WebSocket, ao conectar)
 
 static void sendTo(uint8_t target, const String& msg) {
@@ -337,6 +569,16 @@ static bool handleSerialOnly(const char* cmd, JsonDocument& doc, JsonVariantCons
         scheduleRestart(300);
         return true;
     }
+    if (strcmp(cmd, "wifi_scan") == 0) {
+        if (!startWifiScan()) {
+            reply(SERIAL_CLIENT, id, "error", "falha ao procurar redes");
+            return true;
+        }
+        scanReplySerial = true;
+        scanReplyId     = "";
+        if (!id.isNull()) serializeJson(id, scanReplyId);
+        return true;   // resposta {"type":"wifi_scan",...} ao terminar (scanLoop)
+    }
     return false;
 }
 
@@ -358,8 +600,9 @@ static void handleCommand(uint8_t target, const uint8_t* payload, size_t length)
         JsonDocument out;
         out["type"] = "pong";
         if (!id.isNull()) out["id"] = id;
-        out["device"]  = net_config::get().hostname;
-        out["version"] = FIRMWARE_VERSION;
+        out["device"]    = net_config::get().hostname;
+        out["device_id"] = net_config::get().deviceId;
+        out["version"]   = FIRMWARE_VERSION;
         out["mode"]    = autoMode ? "auto" : "manual";
         sendDoc(target, out);
         return;
@@ -451,6 +694,8 @@ static void onWsEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t lengt
 //  POST /api/config    grava configuração de rede e reinicia      [token]
 //  POST /api/update    grava firmware (.bin, multipart) e reinicia [token]
 //  POST /api/restart   reinicia o módulo                          [token]
+//  POST /api/wifi/scan inicia busca de redes Wi-Fi                [token]
+//  GET  /api/wifi/scan resultado da busca                         [token]
 //  Token: header "Authorization: Bearer <token>" ou ?token=<token>.
 
 static bool httpAuthorized() {
@@ -508,6 +753,23 @@ static void handlePostConfig() {
     doc["restart"] = true;
     sendJson(200, doc);
     scheduleRestart(1000);
+}
+
+// POST inicia a busca de redes; GET devolve {"running":bool,"networks":[...]}
+// (a última lista encontrada). A página repete o GET até running = false.
+static void handleWifiScanStart() {
+    if (!requireAuth()) return;
+    if (!startWifiScan()) return sendError(500, "falha ao procurar redes");
+    JsonDocument doc;
+    doc["running"] = true;
+    sendJson(200, doc);
+}
+
+static void handleWifiScanGet() {
+    if (!requireAuth()) return;
+    String out = String("{\"running\":") + (scanActive ? "true" : "false") +
+                 ",\"networks\":" + scanResult + "}";
+    http.send(200, "application/json", out);
 }
 
 static void handleRestart() {
@@ -599,11 +861,12 @@ static void serialLoop() {
             scheduleRestart(200);
         } else if (line == "rede") {
             const net_config::Config& c = net_config::get();
-            Serial.printf("[CFG] %s ip=%s gw=%s mask=%s dns=%s host=%s | atual %s\n",
+            Serial.printf("[CFG] rede=%s ssid=\"%s\" %s ip=%s gw=%s mask=%s dns=%s host=%s id=%s | atual %s\n",
+                          net_config::modeName(c.mode), c.wifiSsid.c_str(),
                           c.staticIp ? "fixo" : "dhcp", c.ip.toString().c_str(),
                           c.gateway.toString().c_str(), c.subnet.toString().c_str(),
-                          c.dns.toString().c_str(), c.hostname.c_str(),
-                          ETH.localIP().toString().c_str());
+                          c.dns.toString().c_str(), c.hostname.c_str(), c.deviceId.c_str(),
+                          netIp().toString().c_str());
         } else if (line.length()) {
             Serial.println("[?] comandos: JSON {\"cmd\":...} | rede | reset-rede");
         }
@@ -617,29 +880,22 @@ static void serialLoop() {
 // ----------------------------------------------------------------------------
 
 void setup() {
-    relays::begin();          // primeiro: garante relés desligados no boot
+    board::detect();          // DevKit ou WT32-ETH01: define a pinagem (~30 ms)
+    relays::begin();          // logo em seguida: garante relés desligados no boot
     status_led::begin();
 
     Serial.begin(115200);
     Serial.printf("\n%s v%s\n", DEVICE_HOSTNAME, FIRMWARE_VERSION);
+    board::printInfo();
 
     net_config::begin();      // parâmetros de rede salvos na flash
-    const net_config::Config& cfg = net_config::get();
+    Serial.printf("ID %s | rede %s\n", net_config::get().deviceId.c_str(),
+                  net_config::modeName(net_config::get().mode));
 
     relays::onChange([] { stateDirty = true; });
     switchBegin();
 
-    WiFi.onEvent(onNetEvent);
-    if (!ETH.begin(ETH_PHY_ADDR_CFG, ETH_PHY_POWER_PIN, ETH_MDC_PIN, ETH_MDIO_PIN,
-                   ETH_PHY_LAN8720, ETH_CLK_MODE_CFG)) {
-        Serial.println("[ETH] falha ao iniciar o LAN8720 - verifique PHY addr/clock");
-    }
-    if (cfg.staticIp) {
-        ETH.config(cfg.ip, cfg.gateway, cfg.subnet, cfg.dns);
-        Serial.printf("[ETH] IP fixo %s\n", cfg.ip.toString().c_str());
-    } else {
-        Serial.println("[ETH] DHCP");
-    }
+    startNetwork();           // Ethernet ou Wi-Fi, conforme a configuração
 
     ws.begin();
     ws.onEvent(onWsEvent);
@@ -652,6 +908,8 @@ void setup() {
     http.on("/api/config", HTTP_GET, handleGetConfig);
     http.on("/api/config", HTTP_POST, handlePostConfig);
     http.on("/api/restart", HTTP_POST, handleRestart);
+    http.on("/api/wifi/scan", HTTP_POST, handleWifiScanStart);
+    http.on("/api/wifi/scan", HTTP_GET, handleWifiScanGet);
     http.on("/api/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
     http.onNotFound([] { sendError(404, "not found"); });
     http.begin();
@@ -665,6 +923,8 @@ void loop() {
     relays::loop();
     switchLoop();
     serialLoop();
+    scanLoop();
+    wifiLoop();
 
     if (stateDirty) {
         stateDirty = false;

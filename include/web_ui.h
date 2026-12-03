@@ -2,7 +2,8 @@
 
 #include <Arduino.h>
 
-// Página de manutenção servida em GET / : status, configuração de rede e
+// Página de manutenção servida em GET / : status, configuração de rede
+// (Ethernet ou Wi-Fi, IP, hostname, ID, token) e
 // gravação de firmware (OTA). As chamadas à API usam o token informado na
 // própria página (header "Authorization: Bearer <token>").
 static const char WEB_UI_HTML[] PROGMEM = R"HTML(<!doctype html>
@@ -36,6 +37,16 @@ progress{width:100%;margin-top:10px}
 <button class="sec" onclick="loadStatus()">Atualizar</button></section>
 
 <section><h2>Rede (salva na flash)</h2>
+<label>Interface</label>
+<label><input id="m_eth" type="radio" name="netmode" onchange="toggleWifi()"> Ethernet (cabo)</label>
+<label><input id="m_wifi" type="radio" name="netmode" onchange="toggleWifi()"> Wi-Fi</label>
+<div id="wf">
+<label>Rede Wi-Fi (SSID)</label><input id="ssid" type="text" list="ssids" autocomplete="off">
+<datalist id="ssids"></datalist>
+<button class="sec" id="scanBtn" onclick="scan()">Procurar redes</button><div id="scanMsg" class="msg"></div>
+<label>Senha do Wi-Fi <span id="pwInfo"></span></label><input id="wpass" type="password" autocomplete="new-password">
+</div>
+<label>Endereço IP</label>
 <label><input id="dhcp" type="radio" name="mode" onchange="toggleIp()"> DHCP</label>
 <label><input id="static" type="radio" name="mode" onchange="toggleIp()"> IP fixo</label>
 <div id="ipf">
@@ -45,6 +56,7 @@ progress{width:100%;margin-top:10px}
 <label>DNS</label><input id="dns" type="text">
 </div>
 <label>Hostname</label><input id="hostname" type="text">
+<label>ID do dispositivo</label><input id="device_id" type="text">
 <label>Novo token (vazio = manter)</label><input id="newtok" type="password" autocomplete="new-password">
 <button onclick="saveCfg()">Salvar e reiniciar</button><div id="cfgMsg" class="msg"></div>
 </section>
@@ -69,19 +81,34 @@ async function api(path,opt={}){opt.headers=Object.assign(hdr(),opt.headers||{})
  if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
 async function loadStatus(){try{const s=await api('/status');msg('authMsg','Conectado',true);
  const rows=[['Modo','<span class="badge '+s.mode+'">'+(s.mode=='auto'?'automático':'manual')+'</span>'],
- ['Chave em PULSA',s.switch_pulse?'sim':'não'],['Firmware',s.version],['Hostname',s.device],
- ['IP',s.ip+(s.static_ip?' (fixo)':' (DHCP)')],['MAC',s.mac],['Link',s.link_mbps+' Mbps'],
+ ['Chave em PULSA',s.switch_pulse?'sim':'não'],['Firmware',s.version],['ID',s.device_id],['Hostname',s.device],
+ ['Interface',s.net_mode=='wifi'?'Wi-Fi '+(s.ssid||'')+(s.link?' ('+s.rssi+' dBm)':' (desconectado)'):'Ethernet'+(s.link?' '+s.link_mbps+' Mbps':' (sem link)')],
+ ['IP',s.ip+(s.static_ip?' (fixo)':' (DHCP)')],['MAC',s.mac],
  ['Clientes WebSocket',s.clients],['Uptime',s.uptime_s+' s'],['Heap livre',s.heap+' B'],
  ['Relés',s.relays.map((v,i)=>(i+1)+':'+(v?'ON':'off')).join('  ')]];
  $('st').innerHTML=rows.map(r=>'<tr><td>'+r[0]+'</td><td>'+r[1]+'</td></tr>').join('')}catch(e){}}
 function toggleIp(){$('ipf').hidden=$('dhcp').checked}
+function toggleWifi(){$('wf').hidden=!$('m_wifi').checked}
+let pwSaved=false;
+async function scan(){$('scanBtn').disabled=true;msg('scanMsg','Procurando...',true);
+ try{await api('/api/wifi/scan',{method:'POST'});let r;
+  for(let i=0;i<20;i++){await new Promise(f=>setTimeout(f,1000));r=await api('/api/wifi/scan');if(!r.running)break}
+  const dl=$('ssids');dl.replaceChildren(...r.networks.map(n=>{const o=document.createElement('option');
+   o.value=n.ssid;o.label=n.rssi+' dBm'+(n.secure?'':' (aberta)');return o}));
+  msg('scanMsg',r.networks.length+' rede(s) - clique no campo SSID para escolher',true)}
+ catch(e){msg('scanMsg',e.message,false)}$('scanBtn').disabled=false}
 async function loadCfg(){try{const c=await api('/api/config');$(c.static_ip?'static':'dhcp').checked=true;
- for(const k of['ip','gateway','subnet','dns','hostname'])$(k).value=c[k];toggleIp()}catch(e){}}
-async function saveCfg(){const b={static_ip:$('static').checked,hostname:$('hostname').value};
+ $(c.net_mode=='wifi'?'m_wifi':'m_eth').checked=true;$('ssid').value=c.wifi_ssid||'';pwSaved=c.wifi_has_password;
+ $('pwInfo').textContent=pwSaved?'(vazio = manter a salva)':'(vazio = rede aberta)';
+ for(const k of['ip','gateway','subnet','dns','hostname','device_id'])$(k).value=c[k];toggleIp();toggleWifi()}catch(e){}}
+async function saveCfg(){const b={static_ip:$('static').checked,hostname:$('hostname').value,device_id:$('device_id').value,
+ net_mode:$('m_wifi').checked?'wifi':'eth',wifi_ssid:$('ssid').value};if($('wpass').value)b.wifi_password=$('wpass').value;
+ if(b.net_mode=='wifi'&&!b.wifi_ssid)return msg('cfgMsg','Informe a rede Wi-Fi',false);
  for(const k of['ip','gateway','subnet','dns'])b[k]=$(k).value;if($('newtok').value)b.token=$('newtok').value;
- if(!confirm('Gravar configuração e reiniciar o módulo?'))return;
+ if(!confirm('Gravar configuração e reiniciar o módulo?'+(b.net_mode=='wifi'?'
+Ele vai se conectar ao Wi-Fi "'+b.wifi_ssid+'".':'')))return;
  try{await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
- if(b.token){token=b.token;sessionStorage.setItem('tok',token);$('tok').value=token}
+ if(b.token){token=b.token;sessionStorage.setItem('tok',token);$('tok').value=token}$('wpass').value='';
  msg('cfgMsg','Salvo. Reiniciando... '+(b.static_ip?'acesse http://'+b.ip+'/':'verifique o IP no DHCP'),true)}
  catch(e){msg('cfgMsg',e.message,false)}}
 function upload(){const f=$('fw').files[0];if(!f)return msg('fwMsg','Selecione o arquivo .bin',false);
@@ -95,5 +122,5 @@ function upload(){const f=$('fw').files[0];if(!f)return msg('fwMsg','Selecione o
  x.onerror=()=>{$('upBtn').disabled=false;msg('fwMsg','Falha na conexão',false)};x.send(fd)}
 async function restart(){if(!confirm('Reiniciar o módulo?'))return;
  try{await api('/api/restart',{method:'POST'});msg('sysMsg','Reiniciando...',true)}catch(e){msg('sysMsg',e.message,false)}}
-if(token){loadStatus();loadCfg()}
+toggleWifi();if(token){loadStatus();loadCfg()}
 </script></body></html>)HTML";

@@ -7,7 +7,12 @@
 //  Identificação
 // ============================================================================
 #define DEVICE_HOSTNAME   "inter-loki"
-#define FIRMWARE_VERSION  "1.2.0"
+#define FIRMWARE_VERSION  "1.3.0"
+
+// Identificador do módulo (enviado em hello/status/pong). Vazio = "loki-" +
+// final do MAC. Pode ser trocado pela página web, pela serial ou pelo
+// programa do PC (fica salvo na NVS).
+#define DEVICE_ID         ""
 
 // ============================================================================
 //  Rede
@@ -15,6 +20,15 @@
 // Valores PADRÃO. Usados só até a primeira gravação pela página de
 // manutenção (http://<ip>/), que salva IP, hostname e token na flash (NVS).
 // Comando serial "reset-rede" volta a estes valores.
+// Interface de rede: false = Ethernet (LAN8720); true = Wi-Fi. Só uma fica
+// ativa. A rede Wi-Fi (SSID/senha) é salva na NVS ao configurar; os valores
+// abaixo só valem até a primeira gravação.
+#define USE_WIFI          false
+#define WIFI_SSID         ""
+#define WIFI_PASSWORD     ""
+#define WIFI_RETRY_MS     30000   // nova tentativa se o Wi-Fi ficar sem conexão
+
+// IP fixo ou DHCP: vale para a interface escolhida.
 // true = IP fixo (recomendado em infraestrutura); false = DHCP
 #define USE_STATIC_IP     false
 #define STATIC_IP         IPAddress(192, 168, 1, 50)
@@ -50,8 +64,9 @@
 // ============================================================================
 //  Relés
 // ============================================================================
-static const uint8_t RELAY_PINS[] = {15, 2, 4, 14};
-static const uint8_t RELAY_COUNT  = sizeof(RELAY_PINS) / sizeof(RELAY_PINS[0]);
+// Pinos de relés, LEDs e chave dependem da placa (DevKit ou WT32-ETH01) e
+// ficam em src/board.cpp. A placa é detectada no boot (ver include/board.h).
+static const uint8_t RELAY_MAX    = 4;   // máximo; a placa define quantos usa
 
 // A maioria dos módulos de relé com optoacoplador é acionada em nível BAIXO.
 #define RELAY_ACTIVE_LOW   true
@@ -61,14 +76,16 @@ static const uint8_t RELAY_COUNT  = sizeof(RELAY_PINS) / sizeof(RELAY_PINS[0]);
 // ============================================================================
 //  LEDs de status
 // ============================================================================
-#define LED_GREEN_PIN      32   // rede: conectado via Ethernet (com IP)
-#define LED_RED_PIN        33   // modo automático ativo (chave em LIGA)
+// LED verde: rede conectada (Ethernet ou Wi-Fi, com IP).
+// LED vermelho: modo automático ativo (chave em LIGA).
+// Pinos: board::pins() (DevKit 32/33, WT32-ETH01 14/15).
 
 // ============================================================================
 //  Chave seletora (liga / desliga / pulsa) - blocos NA ligados ao GND
 // ============================================================================
 // Entrada em LOW = bloco fechado. Recomendado pull-up externo de 1k-2,2k
 // para 3V3 (corrente de molhagem do contato); o pull-up interno fica ativo.
-#define SWITCH_AUTO_PIN    13   // CHAVE_LIGA: posição LIGA = modo automático
-#define SWITCH_PULSE_PIN   17   // CHAVE_PULSO: posição PULSA (retorno por mola)
+// No WT32-ETH01 a chave LIGA está no GPIO36, que NÃO tem pull-up interno:
+// o pull-up externo é obrigatório.
+// Pinos: board::pins() (DevKit 13/17, WT32-ETH01 36 / PULSA no EN).
 #define SWITCH_DEBOUNCE_MS 50

@@ -1,8 +1,9 @@
-"""Inter Loki: interface do PC para o controlador de relés (ESP32 + LAN8720) pela serial USB.
+"""Inter Loki: interface do PC para o controlador de relés (ESP32, Ethernet ou Wi-Fi) pela serial USB.
 
 Abas:
   Painel    modo (automático/manual), chave PULSA, rede, firmware e acionamento dos 4 relés
-  Rede      lê e grava na ESP32 a configuração de rede (DHCP/IP fixo, hostname, token)
+  Rede      lê e grava na ESP32 a configuração de rede (Ethernet ou Wi-Fi com busca de redes,
+            DHCP/IP fixo, hostname, ID do dispositivo, token)
   Monitor   monitor serial: tudo que a ESP32 escreve e envio manual de comandos
   Firmware  compila e grava o firmware (PlatformIO) na ESP32 pela USB
 
@@ -210,7 +211,7 @@ class App(tk.Tk):
         textos = ttk.Frame(f)
         textos.pack(side="left", padx=12)
         ttk.Label(textos, text="Inter Loki", font=("Segoe UI", 15, "bold")).pack(anchor="w")
-        ttk.Label(textos, text="Controlador de relés via Ethernet (ESP32 + LAN8720) - status, rede e firmware pela USB",
+        ttk.Label(textos, text="Controlador de relés via Ethernet ou Wi-Fi (ESP32) - status, rede e firmware pela USB",
                   foreground="gray").pack(anchor="w")
 
     def montar_conexao(self):
@@ -257,7 +258,7 @@ class App(tk.Tk):
         info = ttk.LabelFrame(topo, text="Estado", padding=8)
         info.pack(side="left", fill="both", expand=True, padx=(8, 0))
         campos = (("Chave PULSA:", "lb_pulsa"), ("Rede:", "lb_rede"), ("IP:", "lb_ip"),
-                  ("Firmware:", "lb_fw"), ("Hostname / MAC:", "lb_host"),
+                  ("Firmware:", "lb_fw"), ("ID do dispositivo:", "lb_id"), ("Hostname / MAC:", "lb_host"),
                   ("Clientes WebSocket:", "lb_clientes"), ("Ligado há:", "lb_uptime"))
         for r, (titulo, nome) in enumerate(campos):
             ttk.Label(info, text=titulo).grid(row=r, column=0, sticky="w", padx=(0, 10))
@@ -316,9 +317,42 @@ class App(tk.Tk):
         f.pack(fill="x")
         f.columnconfigure(1, weight=1)
 
+        # interface: só uma fica ativa
+        self.var_wifi = tk.BooleanVar(value=False)
+        ttk.Label(f, text="Interface:").grid(row=0, column=0, sticky="w", pady=2)
+        modo_rede = ttk.Frame(f)
+        modo_rede.grid(row=0, column=1, sticky="w")
+        ttk.Radiobutton(modo_rede, text="Ethernet (cabo)", value=False, variable=self.var_wifi,
+                        command=self.alternar_wifi).pack(side="left")
+        ttk.Radiobutton(modo_rede, text="Wi-Fi", value=True, variable=self.var_wifi,
+                        command=self.alternar_wifi).pack(side="left", padx=12)
+
+        self.fr_wifi = ttk.Frame(f)
+        self.fr_wifi.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 4))
+        ttk.Label(self.fr_wifi, text="Rede (SSID):", width=16).grid(row=0, column=0, sticky="w", pady=2)
+        self.cb_ssid = ttk.Combobox(self.fr_wifi, width=30)
+        self.cb_ssid.grid(row=0, column=1, sticky="w", pady=2)
+        self.bt_scan = ttk.Button(self.fr_wifi, text="Procurar redes", command=self.procurar_redes)
+        self.bt_scan.grid(row=0, column=2, sticky="w", padx=6)
+        self.lb_scan = ttk.Label(self.fr_wifi, text="", foreground="gray")
+        self.lb_scan.grid(row=0, column=3, sticky="w")
+        ttk.Label(self.fr_wifi, text="Senha:", width=16).grid(row=1, column=0, sticky="w", pady=2)
+        self.en_wpass = ttk.Entry(self.fr_wifi, width=32, show="•")
+        self.en_wpass.grid(row=1, column=1, sticky="w", pady=2)
+        self.var_ver_senha = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.fr_wifi, text="mostrar", variable=self.var_ver_senha,
+                        command=lambda: self.en_wpass.config(show="" if self.var_ver_senha.get() else "•")
+                        ).grid(row=1, column=2, sticky="w", padx=6)
+        self.lb_wpass = ttk.Label(self.fr_wifi, text="vazio = rede aberta", foreground="gray")
+        self.lb_wpass.grid(row=2, column=1, columnspan=3, sticky="w")
+        self.wifi_tem_senha = False
+        self.ssid_salvo = ""
+        self.redes_wifi = {}
+
         self.var_ipfixo = tk.BooleanVar(value=False)
+        ttk.Label(f, text="Endereço IP:").grid(row=2, column=0, sticky="w", pady=2)
         modo = ttk.Frame(f)
-        modo.grid(row=0, column=0, columnspan=2, sticky="w")
+        modo.grid(row=2, column=1, sticky="w")
         ttk.Radiobutton(modo, text="DHCP", value=False, variable=self.var_ipfixo,
                         command=self.alternar_ipfixo).pack(side="left")
         ttk.Radiobutton(modo, text="IP fixo", value=True, variable=self.var_ipfixo,
@@ -326,22 +360,27 @@ class App(tk.Tk):
 
         self.campos_ip = {}
         for r, (chave, titulo) in enumerate((("ip", "IP:"), ("gateway", "Gateway:"),
-                                             ("subnet", "Máscara:"), ("dns", "DNS:")), start=1):
+                                             ("subnet", "Máscara:"), ("dns", "DNS:")), start=3):
             ttk.Label(f, text=titulo).grid(row=r, column=0, sticky="w", pady=2)
             en = ttk.Entry(f, width=20, font=("Consolas", 10))
             en.grid(row=r, column=1, sticky="w", pady=2)
             self.campos_ip[chave] = en
-        ttk.Label(f, text="Hostname:").grid(row=5, column=0, sticky="w", pady=2)
+        ttk.Label(f, text="Hostname:").grid(row=7, column=0, sticky="w", pady=2)
         self.en_host = ttk.Entry(f, width=32)
-        self.en_host.grid(row=5, column=1, sticky="w", pady=2)
-        ttk.Label(f, text="Novo token:").grid(row=6, column=0, sticky="w", pady=2)
+        self.en_host.grid(row=7, column=1, sticky="w", pady=2)
+        ttk.Label(f, text="ID do dispositivo:").grid(row=8, column=0, sticky="w", pady=2)
+        self.en_id = ttk.Entry(f, width=32)
+        self.en_id.grid(row=8, column=1, sticky="w", pady=2)
+        ttk.Label(f, text="identifica o módulo (hello/status/pong): letras, números, '-', '_' e '.', até 32",
+                  foreground="gray").grid(row=9, column=1, sticky="w")
+        ttk.Label(f, text="Novo token:").grid(row=10, column=0, sticky="w", pady=2)
         self.en_token = ttk.Entry(f, width=32, show="•")
-        self.en_token.grid(row=6, column=1, sticky="w", pady=2)
+        self.en_token.grid(row=10, column=1, sticky="w", pady=2)
         ttk.Label(f, text="vazio = manter o atual (8 a 64 caracteres; usado pelo WebSocket e pela página web)",
-                  foreground="gray").grid(row=7, column=1, sticky="w")
+                  foreground="gray").grid(row=11, column=1, sticky="w")
 
         bts = ttk.Frame(f)
-        bts.grid(row=8, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        bts.grid(row=12, column=0, columnspan=2, sticky="w", pady=(10, 0))
         self.botoes_rede = [
             ttk.Button(bts, text="Ler da ESP32", command=lambda: self.mandar({"cmd": "config_get"}, "ler rede")),
             ttk.Button(bts, text="Salvar e reiniciar", command=self.salvar_rede),
@@ -351,14 +390,39 @@ class App(tk.Tk):
         for b in self.botoes_rede:
             b.pack(side="left", padx=(0, 6))
         self.lb_rede_msg = ttk.Label(f, text="", foreground="gray")
-        self.lb_rede_msg.grid(row=9, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.lb_rede_msg.grid(row=13, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.alternar_ipfixo()
+        self.alternar_wifi()
 
         dica = ttk.LabelFrame(aba, text="Acesso pela rede", padding=8)
         dica.pack(fill="x", pady=(8, 0))
         self.lb_acesso = ttk.Label(dica, text="Conecte para ver o endereço.", justify="left")
         self.lb_acesso.pack(anchor="w")
         ttk.Button(dica, text="Abrir página de manutenção", command=self.abrir_pagina).pack(anchor="w", pady=(6, 0))
+
+    def alternar_wifi(self):
+        if self.var_wifi.get():
+            self.fr_wifi.grid()
+        else:
+            self.fr_wifi.grid_remove()
+
+    def procurar_redes(self):
+        if self.mandar({"cmd": "wifi_scan"}, "procurar redes Wi-Fi"):
+            self.bt_scan.config(state="disabled")
+            self.lb_scan.config(text="procurando...", foreground=AMARELO)
+            self.after(15000, lambda: self.bt_scan.config(state="normal"))
+
+    def mostrar_redes_wifi(self, redes):
+        self.bt_scan.config(state="normal")
+        self.redes_wifi = {r.get("ssid", ""): r for r in redes}
+        self.cb_ssid["values"] = [r.get("ssid", "") for r in redes]
+        self.lb_scan.config(text=f"{len(redes)} rede(s) encontrada(s)" if redes else "nenhuma rede encontrada",
+                            foreground=VERDE if redes else "red")
+        if redes and not self.cb_ssid.get():
+            self.cb_ssid.current(0)
+        if redes:
+            self.escrever_log("[wifi] " + ", ".join(f"{r.get('ssid')} ({r.get('rssi')} dBm"
+                                                    f"{'' if r.get('secure') else ', aberta'})" for r in redes[:8]))
 
     def alternar_ipfixo(self):
         estado = "normal" if self.var_ipfixo.get() else "disabled"
@@ -582,7 +646,7 @@ class App(tk.Tk):
         self.modo = None
         self.lb_modo.config(text="—", background=CINZA)
         self.lb_modo_info.config(text="desconectado")
-        for nome in ("lb_pulsa", "lb_rede", "lb_ip", "lb_fw", "lb_host", "lb_clientes", "lb_uptime"):
+        for nome in ("lb_pulsa", "lb_rede", "lb_ip", "lb_fw", "lb_id", "lb_host", "lb_clientes", "lb_uptime"):
             getattr(self, nome).config(text="—", foreground="")
         for ind in self.indicadores:
             ind.config(text="—", background=CINZA)
@@ -607,14 +671,30 @@ class App(tk.Tk):
             self.reles[i] = bool(ligado)
             self.indicadores[i].config(text="LIGADO" if ligado else "desligado",
                                        background=VERDE if ligado else CINZA)
+        # Placa com menos relés (ex.: WT32-ETH01 tem só o R1)
+        for i in range(len(lista), N_RELES):
+            self.reles[i] = False
+            self.indicadores[i].config(text="não existe", background=CINZA)
 
-    def mostrar_rede(self, link, ip, mbps=None):
-        if not link:
-            self.lb_rede.config(text="sem link (cabo desconectado?)", foreground="red")
-        elif not ip or ip == "0.0.0.0":
-            self.lb_rede.config(text=f"link {mbps or '?'} Mbps, aguardando IP", foreground=AMARELO)
+    def mostrar_rede(self, m):
+        """m: mensagem "net" ou "status" (net_mode, link, ip, link_mbps, ssid, rssi)."""
+        link, ip = m.get("link"), m.get("ip")
+        if m.get("net_mode") == "wifi":
+            ssid = m.get("ssid") or "?"
+            if not link:
+                self.lb_rede.config(text=f'Wi-Fi "{ssid}": desconectado', foreground="red")
+            elif not ip or ip == "0.0.0.0":
+                self.lb_rede.config(text=f'Wi-Fi "{ssid}": aguardando IP', foreground=AMARELO)
+            else:
+                self.lb_rede.config(text=f'Wi-Fi "{ssid}" - {m.get("rssi", "?")} dBm', foreground=VERDE)
         else:
-            self.lb_rede.config(text=f"conectada - {mbps or '?'} Mbps", foreground=VERDE)
+            mbps = m.get("link_mbps")
+            if not link:
+                self.lb_rede.config(text="Ethernet: sem link (cabo desconectado?)", foreground="red")
+            elif not ip or ip == "0.0.0.0":
+                self.lb_rede.config(text=f"Ethernet {mbps or '?'} Mbps, aguardando IP", foreground=AMARELO)
+            else:
+                self.lb_rede.config(text=f"Ethernet - {mbps or '?'} Mbps", foreground=VERDE)
         self.lb_ip.config(text=ip if ip and ip != "0.0.0.0" else "—")
         self.ip_atual = ip if link and ip and ip != "0.0.0.0" else None
         if self.ip_atual:
@@ -626,10 +706,11 @@ class App(tk.Tk):
     def mostrar_status(self, s):
         self.mostrar_modo(s.get("mode"), s.get("switch_pulse"))
         self.mostrar_reles(s.get("relays", []))
-        self.mostrar_rede(s.get("link", True), s.get("ip"), s.get("link_mbps"))
+        self.mostrar_rede(s)
         if s.get("ip") and s.get("ip") != "0.0.0.0":
             self.lb_ip.config(text=f"{s['ip']} ({'fixo' if s.get('static_ip') else 'DHCP'})")
         self.lb_fw.config(text=f"v{s.get('version', '?')}")
+        self.lb_id.config(text=s.get("device_id", "—"))
         self.lb_host.config(text=f"{s.get('device', '?')}  /  {s.get('mac', '?')}")
         self.lb_clientes.config(text=str(s.get("clients", "—")))
         seg = int(s.get("uptime_s", 0))
@@ -638,6 +719,15 @@ class App(tk.Tk):
     # ------------------------------------------------------------ rede
 
     def mostrar_config(self, c):
+        self.var_wifi.set(c.get("net_mode") == "wifi")
+        self.alternar_wifi()
+        self.ssid_salvo = c.get("wifi_ssid", "")
+        self.cb_ssid.set(self.ssid_salvo)
+        self.wifi_tem_senha = bool(c.get("wifi_has_password"))
+        self.lb_wpass.config(text="vazio = manter a senha salva" if self.wifi_tem_senha else "vazio = rede aberta")
+        self.en_wpass.delete(0, "end")
+        self.en_id.delete(0, "end")
+        self.en_id.insert(0, c.get("device_id", ""))
         self.var_ipfixo.set(bool(c.get("static_ip")))
         self.alternar_ipfixo()
         for chave, en in self.campos_ip.items():
@@ -651,7 +741,30 @@ class App(tk.Tk):
         self.lb_rede_msg.config(text=f"Lido da ESP32 às {datetime.now():%H:%M:%S}", foreground="gray")
 
     def salvar_rede(self):
-        cfg = {"cmd": "config_set", "static_ip": self.var_ipfixo.get(), "hostname": self.en_host.get().strip()}
+        wifi = self.var_wifi.get()
+        cfg = {"cmd": "config_set", "net_mode": "wifi" if wifi else "eth",
+               "static_ip": self.var_ipfixo.get(), "hostname": self.en_host.get().strip(),
+               "device_id": self.en_id.get().strip()}
+        ssid = self.cb_ssid.get().strip()
+        senha = self.en_wpass.get()
+        if wifi:
+            if not ssid or len(ssid.encode()) > 32:
+                messagebox.showwarning("Rede", "Informe a rede Wi-Fi (SSID, até 32 caracteres).")
+                return
+            if senha and not 8 <= len(senha) <= 64:
+                messagebox.showwarning("Rede", "A senha do Wi-Fi deve ter de 8 a 64 caracteres.")
+                return
+            rede = self.redes_wifi.get(ssid)
+            mantem = self.wifi_tem_senha and ssid == self.ssid_salvo
+            if not senha and not mantem and rede and rede.get("secure"):
+                messagebox.showwarning("Rede", f'A rede "{ssid}" é protegida: informe a senha.')
+                return
+            cfg["wifi_ssid"] = ssid
+            if senha:
+                cfg["wifi_password"] = senha
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", cfg["device_id"]):
+            messagebox.showwarning("Rede", "ID do dispositivo: letras, números, '-', '_' e '.', até 32 caracteres.")
+            return
         if cfg["static_ip"]:
             for chave, en in self.campos_ip.items():
                 valor = en.get().strip()
@@ -668,21 +781,24 @@ class App(tk.Tk):
                 messagebox.showwarning("Rede", "O token deve ter de 8 a 64 caracteres.")
                 return
             cfg["token"] = token
-        resumo = (f"IP fixo {cfg['ip']}" if cfg["static_ip"] else "DHCP") + f", hostname {cfg['hostname']}" \
-                 + (", token novo" if token else "")
+        resumo = (f'Wi-Fi "{ssid}"' if wifi else "Ethernet") + ", " \
+                 + (f"IP fixo {cfg['ip']}" if cfg["static_ip"] else "DHCP") \
+                 + f"\nhostname {cfg['hostname']}, ID {cfg['device_id']}" + (", token novo" if token else "")
         if not messagebox.askyesno("Salvar rede", f"Gravar na ESP32 e reiniciar?\n\n{resumo}"):
             return
         mostrar = None
-        if token:
-            mascarado = dict(cfg, token="********")
-            mostrar = json.dumps(mascarado, separators=(",", ":"))
+        segredos = {k: "********" for k in ("token", "wifi_password") if k in cfg}
+        if segredos:
+            mostrar = json.dumps(dict(cfg, **segredos), separators=(",", ":"))
         if self.mandar(cfg, "salvar rede", mostrar=mostrar):
             self.en_token.delete(0, "end")
+            self.en_wpass.delete(0, "end")
             self.lb_rede_msg.config(text="Enviado... a ESP32 reinicia ao gravar.", foreground=AMARELO)
 
     def restaurar_rede(self):
         if messagebox.askyesno("Restaurar padrões", "Apagar a configuração de rede salva e voltar aos padrões "
-                                                    "do firmware (DHCP, token padrão)? A ESP32 reinicia."):
+                                                    "do firmware (Ethernet, DHCP, token padrão; a rede Wi-Fi salva é esquecida)? "
+                                                    "A ESP32 reinicia."):
             self.mandar({"cmd": "config_reset"}, "restaurar rede")
 
     def reiniciar(self):
@@ -828,7 +944,7 @@ class App(tk.Tk):
         if not self.leitor:
             messagebox.showwarning("Monitor", "Conecte à ESP32 primeiro.")
             return
-        mostrar = re.sub(r'("token"\s*:\s*")[^"]*"', r'\1********"', texto)
+        mostrar = re.sub(r'("(?:token|wifi_password)"\s*:\s*")[^"]*"', r'\1********"', texto)
         try:
             self.leitor.enviar(texto, mostrar)
         except (serial.SerialException, OSError) as e:
@@ -876,7 +992,7 @@ class App(tk.Tk):
                 novo = not self.firmware_ok
                 self.firmware_ok = True
                 versao = msg.get("version", "?")
-                self.status(f"Firmware v{versao} OK - {msg.get('device', '')}", "green")
+                self.status(f"Firmware v{versao} OK - {msg.get('device_id') or msg.get('device', '')}", "green")
                 self.lb_versao.config(text=f"firmware v{versao}", foreground="green")
                 if "mode" in msg:
                     self.mostrar_modo(msg["mode"])
@@ -891,8 +1007,11 @@ class App(tk.Tk):
                 self.mostrar_reles(msg.get("relays", []))
                 if anterior and anterior != self.modo:
                     self.escrever_log("[chave] modo " + ("AUTOMÁTICO" if self.modo == "auto" else "MANUAL"))
+            elif tipo == "wifi_scan":
+                self.pendentes.pop(msg.get("id"), None)
+                self.mostrar_redes_wifi(msg.get("networks", []))
             elif tipo == "net":
-                self.mostrar_rede(msg.get("link"), msg.get("ip"), msg.get("link_mbps"))
+                self.mostrar_rede(msg)
                 self.escrever_log("[rede] " + (f"IP {msg.get('ip')}" if msg.get("ip") else
                                                "link ok" if msg.get("link") else "link perdido"))
             elif tipo == "config":
@@ -911,6 +1030,9 @@ class App(tk.Tk):
                 self.escrever_log(f"✗ {desc + ': ' if desc else ''}{erro}")
                 if desc == "salvar rede":
                     self.lb_rede_msg.config(text=f"Erro: {erro}", foreground="red")
+                elif desc == "procurar redes Wi-Fi":
+                    self.bt_scan.config(state="normal")
+                    self.lb_scan.config(text=erro, foreground="red")
         self.after(50, self.processar_fila)
 
     def sair(self):

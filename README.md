@@ -1,19 +1,63 @@
 # Inter Loki - Firmware
 
-Controlador de 4 relés via Ethernet (ESP32 DevKitC-32E + LAN8720).
-Comandos em tempo real por WebSocket (JSON). Página web de manutenção para
-status, configuração de rede e gravação de firmware.
+Controlador de 4 relés via Ethernet (ESP32 DevKitC-32E + LAN8720, ou
+WT32-ETH01 com LAN8720 integrado) ou Wi-Fi.
+Comandos em tempo real por WebSocket (JSON), iguais nas duas interfaces.
+Página web de manutenção para status, configuração de rede e gravação de
+firmware.
 
-## Pinos
+## Ethernet ou Wi-Fi
 
-| Função                    | GPIO |
-|---------------------------|------|
-| Relés 1-4                 | 15, 2, 4, 14 (ativos em LOW) |
-| Chave LIGA (CHAVE_LIGA)   | 13 |
-| Chave PULSA (CHAVE_PULSO) | 17 |
-| LED verde (rede)          | 32 |
-| LED vermelho (automático) | 33 |
-| LAN8720 (RMII)            | 0 (clock), 16 (power), 18, 19, 21, 22, 23, 25, 26, 27 |
+Só uma interface fica ativa, escolhida na configuração de rede (`net_mode`:
+`"eth"` ou `"wifi"`). O padrão é Ethernet (`USE_WIFI` no `config.h`).
+
+- A última rede Wi-Fi (SSID e senha) fica salva na flash (NVS). O módulo
+  reconecta sozinho ao ligar e se a rede cair (nova tentativa a cada 30 s,
+  `WIFI_RETRY_MS`).
+- DHCP ou IP fixo vale para a interface escolhida.
+- WebSocket (`ws://<ip>:81`), página web, API HTTP e OTA funcionam igual nas
+  duas interfaces.
+- A senha do Wi-Fi nunca é devolvida pela API. Em `config_set`, sem
+  `wifi_password` a senha salva é mantida, a não ser que o SSID mude (rede nova
+  sem senha = rede aberta).
+
+## ID do dispositivo
+
+`device_id` identifica o módulo e é enviado em `hello`, `pong` e `status`.
+Definido manualmente pela página web, pela serial (`config_set`) ou pelo
+programa do PC. Padrão: `DEVICE_ID` do `config.h` ou, se vazio,
+`loki-` + final do MAC (ex.: `loki-a1b2c3`). Letras, números, `-`, `_` e `.`,
+até 32 caracteres.
+
+## Placas e pinos
+
+O mesmo firmware roda em duas placas. A placa é detectada no boot
+(`src/board.cpp`) e informada na serial (`[PLACA] ...`) e no campo `board`
+de `hello` e `status` (`"devkit"` ou `"wt32-eth01"`).
+
+Detecção: no WT32-ETH01 o oscilador de 50 MHz do LAN8720 só liga com o
+GPIO16 em HIGH, e o clock entra no GPIO0. O firmware lê o GPIO0 com GPIO16 em
+LOW e depois em HIGH: clock só com HIGH = WT32-ETH01; qualquer outro caso =
+DevKit. Para fixar a placa sem detecção, use em `build_flags`:
+`-DBOARD_FORCE=1` (DevKit) ou `-DBOARD_FORCE=2` (WT32-ETH01).
+
+| Função                    | DevKit + LAN8720 (pág. 1/2) | WT32-ETH01 (pág. 3) |
+|---------------------------|-----------------------------|---------------------|
+| Relés (ativos em LOW)     | R1-R4: 15, 2, 4, 14         | só R1: 4            |
+| Chave LIGA (CHAVE_AUTO)   | 13                          | 36 (sem pull-up interno) |
+| Chave PULSA (CHAVE_PULSO) | 17                          | EN (reset por hardware, sem leitura no firmware) |
+| LED verde (rede)          | 32                          | 14                  |
+| LED vermelho (automático) | 33                          | 15                  |
+| LAN8720 (RMII)            | 0 (clock), 16 (power), 18, 19, 21, 22, 23, 25, 26, 27 | interno, mesmos pinos |
+
+No WT32-ETH01 o firmware usa só um relé (R1, GPIO4): `relays` em `state`/
+`status` tem 1 item e comandos para relé 2-4 são recusados. Os outros pinos do
+diagrama não servem: GPIO35 só tem entrada, e GPIO2/GPIO12 são de strapping
+(GPIO12 em alto no boot seleciona flash de 1,8 V e a placa não inicia).
+
+GPIO36 (chave LIGA no WT32-ETH01) não tem pull-up interno: precisa de pull-up
+externo para 3V3 (1k-2,2k). A chave PULSA vai direto no EN; `switch_pulse`
+fica sempre `false` nessa placa.
 
 ## Chave seletora e LEDs
 
@@ -21,9 +65,11 @@ status, configuração de rede e gravação de firmware.
 |---------|-------------|--------|
 | LIGA    | automático  | Relés comandados pela rede. LED vermelho aceso. |
 | DESLIGA | manual      | Todos os relés desligados. Comandos de relé pela rede respondem `"modo manual"`. |
-| PULSA   | -           | Lida e reportada (`switch_pulse`). Ação ainda não definida. |
+| PULSA   | -           | Reinicia a ESP32 (relés desligados antes). Só ao acionar: chave já em PULSA no boot não reinicia. |
 
-LED verde: apagado = sem cabo; piscando = aguardando IP; aceso = conectado.
+LED verde: apagado = sem cabo (Ethernet) ou fora do Wi-Fi; piscando rápido
+(400 ms) = aguardando IP; aceso fixo = conectado pela Ethernet; piscando lento
+(1 s aceso / 1 s apagado) = conectado pelo Wi-Fi.
 Pisca rápido a cada comando recebido.
 
 ## Primeira instalação
@@ -33,7 +79,12 @@ Pisca rápido a cada comando recebido.
    padrões de `include/config.h` (token `troque-este-token`).
 3. Descubra o IP (roteador ou monitor serial: `pio device monitor`).
 4. Abra `http://<ip>/`, informe o token e, em **Rede**, configure IP fixo,
-   hostname e um novo token. **Salvar e reiniciar** grava na flash.
+   hostname, ID e um novo token. **Salvar e reiniciar** grava na flash.
+
+Para usar Wi-Fi sem rede cabeada: conecte pela USB, abra o programa do PC
+(`interface/`), aba **Rede** > **Wi-Fi** > **Procurar redes**, escolha a rede,
+informe a senha e **Salvar e reiniciar**. Ou pela serial:
+`{"cmd":"config_set","net_mode":"wifi","wifi_ssid":"MinhaRede","wifi_password":"senha123"}`.
 
 A partir daí o módulo sobe sempre com essa configuração ao ser energizado,
 sem precisar de computador.
@@ -41,7 +92,8 @@ sem precisar de computador.
 ## Página de manutenção (`http://<ip>/`)
 
 - **Status**: modo (automático/manual), chave PULSA, versão, IP, link, relés.
-- **Rede**: DHCP ou IP fixo, gateway, máscara, DNS, hostname e token.
+- **Rede**: Ethernet ou Wi-Fi (procurar redes, SSID, senha), DHCP ou IP
+  fixo, gateway, máscara, DNS, hostname, ID do dispositivo e token.
   Salvo na NVS; reinicia para aplicar.
 - **Gravar firmware**: envie o `.bin` gerado por `pio run`
   (`.pio/build/esp32dev/firmware.bin`). Os relés são desligados durante a
@@ -61,8 +113,9 @@ Escolha a porta da ESP32 e clique **Conectar**. Abas:
 - **Painel**: modo (AUTOMÁTICO/MANUAL), chave PULSA, rede, versão, uptime e
   os 4 relés (ligar, desligar, inverter, pulso, todos). Atualiza a cada 2 s.
   Os botões de relé ficam desabilitados no modo manual.
-- **Rede**: lê e grava a configuração de rede (DHCP/IP fixo, hostname,
-  token), restaura os padrões, reinicia. Mostra o endereço da página web.
+- **Rede**: lê e grava a configuração de rede (Ethernet ou Wi-Fi com busca
+  de redes, DHCP/IP fixo, hostname, ID do dispositivo, token), restaura os
+  padrões, reinicia. Mostra o endereço da página web.
 - **Monitor serial**: tudo que a ESP32 escreve e envio manual de comandos.
 - **Firmware**: compila e grava pela USB com o PlatformIO
   (`pio run -t upload`). A configuração de rede salva é mantida.
@@ -78,19 +131,23 @@ WebSocket (ver "Acionamento dos relés") e mais os de manutenção, só pela USB
 
 | Comando | Efeito |
 |---------|--------|
-| `{"cmd":"config_get"}` | Responde `{"type":"config","static_ip":...,"ip":...,"gateway":...,"subnet":...,"dns":...,"hostname":...}` (sem o token) |
-| `{"cmd":"config_set","static_ip":true,"ip":"192.168.1.50","gateway":"192.168.1.1","subnet":"255.255.255.0","dns":"192.168.1.1","hostname":"inter-loki","token":"novo-token"}` | Grava e reinicia. `token` é opcional. Com `"static_ip":false` os campos de IP não são exigidos. |
-| `{"cmd":"config_reset"}` | Apaga a configuração salva e reinicia com os padrões do `config.h`. |
+| `{"cmd":"config_get"}` | Responde `{"type":"config","net_mode":"eth","wifi_ssid":...,"wifi_has_password":...,"device_id":...,"static_ip":...,"ip":...,"gateway":...,"subnet":...,"dns":...,"hostname":...}` (sem token e sem senha) |
+| `{"cmd":"config_set","net_mode":"eth","static_ip":true,"ip":"192.168.1.50","gateway":"192.168.1.1","subnet":"255.255.255.0","dns":"192.168.1.1","hostname":"inter-loki","device_id":"loki-01","token":"novo-token"}` | Grava e reinicia. Campos ausentes mantêm o valor salvo. Com `"static_ip":false` os campos de IP não são exigidos. |
+| `{"cmd":"config_set","net_mode":"wifi","wifi_ssid":"MinhaRede","wifi_password":"senha123"}` | Passa para Wi-Fi e reinicia. `wifi_password`: 8 a 64 caracteres; omita para manter a salva. |
+| `{"cmd":"wifi_scan"}` | Procura redes Wi-Fi (funciona nos dois modos). Responde `{"type":"wifi_scan","networks":[{"ssid":"MinhaRede","rssi":-55,"secure":true}]}` |
+| `{"cmd":"config_reset"}` | Apaga a configuração salva (inclusive a rede Wi-Fi) e reinicia com os padrões do `config.h`. |
 | `{"cmd":"restart"}` | Reinicia. |
 
 A ESP32 também envia sozinha pela serial:
 
 ```json
 {"type":"state","mode":"auto","switch_pulse":false,"relays":[true,false,false,false]}
-{"type":"net","link":true,"ip":"192.168.1.50","link_mbps":100}
+{"type":"net","net_mode":"eth","link":true,"ip":"192.168.1.50","link_mbps":100}
+{"type":"net","net_mode":"wifi","link":true,"ip":"192.168.1.60","link_mbps":0,"ssid":"MinhaRede","rssi":-55}
 ```
 
-Linhas de log começam com `[` (ex.: `[ETH] link ok`) e não são JSON.
+Linhas de log começam com `[` (ex.: `[ETH] link ok`, `[WIFI] IP ...`) e não
+são JSON.
 
 Comandos em texto simples, para um terminal serial comum:
 
@@ -113,6 +170,8 @@ Autenticação: header `Authorization: Bearer <token>` ou `?token=<token>`.
 | POST   | `/api/config` | Grava configuração e reinicia. |
 | POST   | `/api/update` | Grava firmware (`multipart/form-data`) e reinicia. |
 | POST   | `/api/restart`| Reinicia. |
+| POST   | `/api/wifi/scan` | Inicia busca de redes Wi-Fi. |
+| GET    | `/api/wifi/scan` | `{"running":false,"networks":[...]}`: última busca (repita até `running` = false). |
 
 Exemplos:
 
@@ -131,9 +190,9 @@ Resposta de `/status`:
 
 ```json
 {
-  "device": "inter-loki", "version": "1.2.0",
+  "device": "inter-loki", "device_id": "loki-01", "version": "1.3.0",
   "mode": "auto", "switch_pulse": false,
-  "mac": "...", "ip": "192.168.1.50", "static_ip": true,
+  "mac": "...", "net_mode": "eth", "ip": "192.168.1.50", "static_ip": true,
   "link": true, "link_mbps": 100, "uptime_s": 3600,
   "clients": 1, "heap": 180000,
   "relays": [true, false, false, false]
@@ -141,13 +200,14 @@ Resposta de `/status`:
 ```
 
 `mode`: `"auto"` (chave em LIGA) ou `"manual"` (chave fora de LIGA).
+No Wi-Fi, `/status` também traz `ssid` e `rssi` (dBm); `link_mbps` é 0.
 
 ## Acionamento dos relés (WebSocket)
 
 Conexão: `ws://<ip>:81/?token=<token>`. Ao conectar o módulo envia:
 
 ```json
-{"type":"hello","device":"inter-loki","version":"1.2.0","mac":"...","mode":"auto","relays":[false,false,false,false]}
+{"type":"hello","device":"inter-loki","device_id":"loki-01","version":"1.3.0","mac":"...","net_mode":"wifi","mode":"auto","relays":[false,false,false,false]}
 ```
 
 Relés numerados de 1 a 4. `id` é opcional e volta na resposta.
@@ -168,8 +228,8 @@ Respostas:
 ```json
 {"type":"ack","id":1,"ok":true}
 {"type":"error","id":1,"error":"modo manual"}
-{"type":"pong","id":6,"device":"inter-loki","version":"1.2.0","mode":"auto"}
-{"type":"status","id":5,"device":"inter-loki","version":"1.2.0","mode":"manual","switch_pulse":false,"ip":"192.168.1.50","relays":[false,false,false,false],"...":"..."}
+{"type":"pong","id":6,"device":"inter-loki","device_id":"loki-01","version":"1.3.0","mode":"auto"}
+{"type":"status","id":5,"device":"inter-loki","device_id":"loki-01","version":"1.3.0","mode":"manual","switch_pulse":false,"ip":"192.168.1.50","relays":[false,false,false,false],"...":"..."}
 ```
 
 Erros possíveis: `json invalido`, `modo manual`, `relay invalido`,
@@ -188,3 +248,7 @@ Broadcast para todos os clientes a cada mudança de relé ou de modo:
 - `PULSE_MAX_MS`: duração máxima do pulso.
 - `RELAY_ACTIVE_LOW`: polaridade do módulo de relés.
 - `ETH_PHY_ADDR_CFG`: endereço do PHY (tente 0 se não for detectado).
+- `USE_WIFI`, `WIFI_SSID`, `WIFI_PASSWORD`: interface e rede padrão (até a
+  primeira gravação da configuração).
+- `WIFI_RETRY_MS`: intervalo entre tentativas de reconectar ao Wi-Fi.
+- `DEVICE_ID`: ID padrão (vazio = `loki-` + final do MAC).

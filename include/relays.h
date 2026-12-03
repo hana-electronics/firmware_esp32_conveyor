@@ -10,7 +10,7 @@ void begin();
 // Deve ser chamado no loop (encerra pulsos).
 void loop();
 
-// index: 0..RELAY_COUNT-1. Retorna false se índice inválido.
+// index: 0..count()-1. Retorna false se índice inválido.
 bool set(uint8_t index, bool on);
 bool toggle(uint8_t index);
 bool pulse(uint8_t index, uint32_t ms);

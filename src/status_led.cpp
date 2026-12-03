@@ -1,5 +1,6 @@
 #include "status_led.h"
 
+#include "board.h"
 #include "config.h"
 
 namespace status_led {
@@ -15,10 +16,11 @@ bool blink(uint32_t periodMs) { return (millis() % periodMs) < (periodMs / 2); }
 }  // namespace
 
 void begin() {
-    pinMode(LED_GREEN_PIN, OUTPUT);
-    pinMode(LED_RED_PIN, OUTPUT);
-    digitalWrite(LED_GREEN_PIN, LOW);
-    digitalWrite(LED_RED_PIN, LOW);
+    const board::Pins& p = board::pins();
+    pinMode(p.ledGreen, OUTPUT);
+    pinMode(p.ledRed, OUTPUT);
+    digitalWrite(p.ledGreen, LOW);
+    digitalWrite(p.ledRed, LOW);
 }
 
 void setState(State s) { current = s; }
@@ -34,12 +36,13 @@ void loop() {
         case State::NO_LINK:    green = false;         break;
         case State::WAITING_IP: green = blink(400);    break;
         case State::CONNECTED:  green = true;          break;
+        case State::CONNECTED_WIFI: green = blink(2000); break;
     }
 
     if ((int32_t)(activityUntil - millis()) > 0) green = !green;
 
-    digitalWrite(LED_GREEN_PIN, green ? HIGH : LOW);
-    digitalWrite(LED_RED_PIN, autoMode ? HIGH : LOW);
+    digitalWrite(board::pins().ledGreen, green ? HIGH : LOW);
+    digitalWrite(board::pins().ledRed, autoMode ? HIGH : LOW);
 }
 
 }  // namespace status_led
